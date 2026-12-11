@@ -153,6 +153,10 @@ name = "input"
 path = "examples/input.rs"
 
 [[example]]
+name = "obsidian_glass_spike"
+path = "examples/obsidian_glass_spike.rs"
+
+[[example]]
 name = "on_window_close_quit"
 path = "examples/on_window_close_quit.rs"
 
