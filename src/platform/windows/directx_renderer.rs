@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use std::{
     mem::ManuallyDrop,
     sync::{Arc, OnceLock},
@@ -1242,7 +1243,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
@@ -1282,7 +1283,7 @@ fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11Ble
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
@@ -1754,5 +1755,169 @@ mod dxgi {
             (number >> 16) & 0xFFFF,
             number & 0xFFFF
         ))
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+    use windows::{
+        Win32::Foundation::HMODULE,
+        Win32::Graphics::Direct3D::Fxc::D3DCompile,
+        core::PCSTR,
+    };
+
+    const SHADERS: &str = r#"
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps_straight() : SV_Target { return float4(1, 1, 1, 0.5); }
+float4 ps_premultiplied() : SV_Target { return float4(0.5, 0.5, 0.5, 0.5); }
+"#;
+
+    fn compile(entry: &str, target: &str) -> Vec<u8> {
+        let entry = format!("{entry}\0");
+        let target = format!("{target}\0");
+        let mut blob = None;
+        let mut errors = None;
+        unsafe {
+            let result = D3DCompile(
+                SHADERS.as_ptr() as *const _,
+                SHADERS.len(),
+                None,
+                None,
+                None,
+                PCSTR::from_raw(entry.as_ptr()),
+                PCSTR::from_raw(target.as_ptr()),
+                0,
+                0,
+                &mut blob,
+                Some(&mut errors),
+            );
+            if result.is_err() {
+                let errors = errors.unwrap();
+                panic!(
+                    "{}",
+                    std::ffi::CStr::from_ptr(errors.GetBufferPointer() as *const i8)
+                        .to_string_lossy()
+                );
+            }
+            let blob = blob.unwrap();
+            std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
+                .to_vec()
+        }
+    }
+
+    /// Draws two fullscreen layers with 0.5 coverage into a cleared transparent target
+    /// and returns the resulting BGRA pixel.
+    fn draw_two_layers(
+        blend: fn(&ID3D11Device) -> Result<ID3D11BlendState>,
+        pixel_shader: &str,
+    ) -> [u8; 4] {
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+            let device: ID3D11Device = device.unwrap();
+            let context: ID3D11DeviceContext = context.unwrap();
+
+            let mut desc = D3D11_TEXTURE2D_DESC {
+                Width: 1,
+                Height: 1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: RENDER_TARGET_FORMAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut target = None;
+            device.CreateTexture2D(&desc, None, Some(&mut target)).unwrap();
+            let target = target.unwrap();
+            let mut rtv = None;
+            device
+                .CreateRenderTargetView(&target, None, Some(&mut rtv))
+                .unwrap();
+
+            let vs_bytes = compile("vs", "vs_4_1");
+            let ps_bytes = compile(pixel_shader, "ps_4_1");
+            let mut vs = None;
+            device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)).unwrap();
+            let mut ps = None;
+            device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)).unwrap();
+
+            context.ClearRenderTargetView(rtv.as_ref().unwrap(), &[0.0; 4]);
+            context.OMSetRenderTargets(Some(&[rtv]), None);
+            context.OMSetBlendState(&blend(&device).unwrap(), None, 0xFFFFFFFF);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 1.0,
+                Height: 1.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(vs.as_ref(), None);
+            context.PSSetShader(ps.as_ref(), None);
+            context.Draw(3, 0);
+            context.Draw(3, 0);
+
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+            let staging = staging.unwrap();
+            context.CopyResource(&staging, &target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+            let pixel = *(mapped.pData as *const [u8; 4]);
+            context.Unmap(&staging, 0);
+            pixel
+        }
+    }
+
+    // 0.5 over 0.5 over transparent is 0.75 coverage; with DestBlendAlpha = ONE it saturated to 1.0.
+    fn assert_over(pixel: [u8; 4]) {
+        let expected = (0.75f32 * 255.0).round() as i32;
+        for channel in pixel {
+            assert!(
+                (channel as i32 - expected).abs() <= 1,
+                "expected premultiplied 0.75 in every channel, got {pixel:?}"
+            );
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn main_blend_composes_alpha_with_over() {
+        assert_over(draw_two_layers(create_blend_state, "ps_straight"));
+    }
+
+    #[std::prelude::v1::test]
+    fn path_sprite_blend_composes_alpha_with_over() {
+        assert_over(draw_two_layers(
+            create_blend_state_for_path_sprite,
+            "ps_premultiplied",
+        ));
     }
 }

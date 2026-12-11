@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use super::{BoolExt, MacDisplay, NSRange, NSStringExt, ns_string, renderer};
 use crate::{
     AnyWindowHandle, Bounds, Capslock, DisplayLink, ExternalPaths, FileDropEvent,
@@ -1255,6 +1256,7 @@ impl PlatformWindow for MacWindow {
     fn set_app_id(&mut self, _app_id: &str) {}
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
+        let background_appearance = background_appearance.to_legacy();
         let mut this = self.0.as_ref().lock();
 
         let opaque = background_appearance == WindowBackgroundAppearance::Opaque;

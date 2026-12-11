@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use std::{
     cell::{Ref, RefCell, RefMut},
     ffi::c_void,
@@ -948,7 +949,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut state = self.borrow_mut();
-        state.background_appearance = background_appearance;
+        state.background_appearance = background_appearance.to_legacy();
         update_window(state);
     }
 

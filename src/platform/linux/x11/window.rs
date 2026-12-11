@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
@@ -1379,7 +1380,7 @@ impl PlatformWindow for X11Window {
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut state = self.0.state.borrow_mut();
-        state.background_appearance = background_appearance;
+        state.background_appearance = background_appearance.to_legacy();
         let transparent = state.is_transparent();
         state.renderer.update_transparency(transparent);
     }

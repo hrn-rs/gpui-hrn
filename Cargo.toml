@@ -189,6 +189,10 @@ name = "svg"
 path = "examples/svg/svg.rs"
 
 [[example]]
+name = "system_backdrop"
+path = "examples/system_backdrop.rs"
+
+[[example]]
 name = "tab_stop"
 path = "examples/tab_stop.rs"
 

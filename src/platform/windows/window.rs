@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
@@ -19,7 +20,7 @@ use smallvec::SmallVec;
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         System::{Com::*, LibraryLoader::*, Ole::*, SystemServices::*},
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -758,7 +759,27 @@ impl PlatformWindow for WindowsWindow {
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let hwnd = self.0.hwnd;
 
-        match background_appearance {
+        let backdrop = match background_appearance {
+            WindowBackgroundAppearance::MicaBackdrop => Some(DWMSBT_MAINWINDOW),
+            WindowBackgroundAppearance::MicaAltBackdrop => Some(DWMSBT_TABBEDWINDOW),
+            WindowBackgroundAppearance::AcrylicBackdrop => Some(DWMSBT_TRANSIENTWINDOW),
+            _ => None,
+        };
+        if let Some(kind) = backdrop
+            && windows_build_number() >= SYSTEM_BACKDROP_MIN_BUILD
+        {
+            let dark = matches!(
+                self.0.state.borrow().appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            );
+            // An accent policy left over from `Blurred` draws on top of the DWM backdrop.
+            set_window_composition_attribute(hwnd, None, 0);
+            set_system_backdrop(hwnd, kind, dark);
+            return;
+        }
+        clear_system_backdrop(hwnd);
+
+        match background_appearance.to_legacy() {
             WindowBackgroundAppearance::Opaque => {
                 // ACCENT_DISABLED
                 set_window_composition_attribute(hwnd, None, 0);
@@ -767,7 +788,7 @@ impl PlatformWindow for WindowsWindow {
                 // Use ACCENT_ENABLE_TRANSPARENTGRADIENT for transparent background
                 set_window_composition_attribute(hwnd, None, 2);
             }
-            WindowBackgroundAppearance::Blurred => {
+            _ => {
                 // Enable acrylic blur
                 // ACCENT_ENABLE_ACRYLICBLURBEHIND
                 set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
@@ -1314,6 +1335,61 @@ fn retrieve_window_placement(
     let bounds = bounds.to_device_pixels(scale_factor);
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
     Ok(placement)
+}
+
+/// First build with `DWMWA_SYSTEMBACKDROP_TYPE` (Windows 11 22H2).
+const SYSTEM_BACKDROP_MIN_BUILD: u32 = 22621;
+
+fn windows_build_number() -> u32 {
+    let mut version = unsafe { std::mem::zeroed() };
+    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+    if status.is_ok() { version.dwBuildNumber } else { 0 }
+}
+
+fn set_system_backdrop(hwnd: HWND, kind: DWM_SYSTEMBACKDROP_TYPE, dark: bool) {
+    // -1 margins turn the whole client area into "sheet of glass", so every transparent pixel
+    // of the composition swap chain shows the backdrop.
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    let dark = BOOL::from(dark);
+    unsafe {
+        DwmExtendFrameIntoClientArea(hwnd, &margins).log_err();
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .log_err();
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &kind as *const _ as *const _,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .log_err();
+    }
+}
+
+fn clear_system_backdrop(hwnd: HWND) {
+    if windows_build_number() < SYSTEM_BACKDROP_MIN_BUILD {
+        return;
+    }
+    let margins = MARGINS::default();
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &DWMSBT_AUTO as *const _ as *const _,
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        )
+        .log_err();
+        DwmExtendFrameIntoClientArea(hwnd, &margins).log_err();
+    }
 }
 
 fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {

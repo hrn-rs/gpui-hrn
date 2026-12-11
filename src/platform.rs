@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 mod app_menu;
 mod keyboard;
 mod keystroke;
@@ -1323,6 +1324,29 @@ pub enum WindowBackgroundAppearance {
     ///
     /// Not always supported.
     Blurred,
+    /// Windows 11 22H2+ DWM Mica system backdrop (`DWMSBT_MAINWINDOW`).
+    ///
+    /// Falls back to [`Self::Blurred`] on older Windows builds and other platforms.
+    MicaBackdrop,
+    /// Windows 11 22H2+ DWM Mica Alt system backdrop (`DWMSBT_TABBEDWINDOW`).
+    ///
+    /// Falls back to [`Self::Blurred`] on older Windows builds and other platforms.
+    MicaAltBackdrop,
+    /// Windows 11 22H2+ DWM Acrylic system backdrop (`DWMSBT_TRANSIENTWINDOW`).
+    ///
+    /// Falls back to [`Self::Blurred`] on older Windows builds and other platforms.
+    AcrylicBackdrop,
+}
+
+impl WindowBackgroundAppearance {
+    /// Maps the Windows system backdrop variants to [`Self::Blurred`] for platforms that only
+    /// know the original three variants.
+    pub fn to_legacy(self) -> Self {
+        match self {
+            Self::MicaBackdrop | Self::MicaAltBackdrop | Self::AcrylicBackdrop => Self::Blurred,
+            other => other,
+        }
+    }
 }
 
 /// The options that can be configured for a file dialog prompt
