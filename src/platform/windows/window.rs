@@ -1343,7 +1343,11 @@ const SYSTEM_BACKDROP_MIN_BUILD: u32 = 22621;
 fn windows_build_number() -> u32 {
     let mut version = unsafe { std::mem::zeroed() };
     let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
-    if status.is_ok() { version.dwBuildNumber } else { 0 }
+    if status.is_ok() {
+        version.dwBuildNumber
+    } else {
+        0
+    }
 }
 
 fn set_system_backdrop(hwnd: HWND, kind: DWM_SYSTEMBACKDROP_TYPE, dark: bool) {
