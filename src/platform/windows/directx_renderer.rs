@@ -106,7 +106,7 @@ struct BlurPipelines {
 }
 
 struct BlurLevel {
-    texture: ID3D11Texture2D,
+    _texture: ID3D11Texture2D,
     rtv: [Option<ID3D11RenderTargetView>; 1],
     srv: [Option<ID3D11ShaderResourceView>; 1],
     width: u32,
@@ -1282,7 +1282,7 @@ impl BlurChain {
             unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv))? };
             let srv = srv(&texture)?;
             levels.push(BlurLevel {
-                texture,
+                _texture: texture,
                 rtv: [rtv],
                 srv,
                 width: level_width,
