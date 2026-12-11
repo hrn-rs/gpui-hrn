@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 #![cfg_attr(any(not(target_os = "macos"), feature = "macos-blade"), allow(unused))]
 
@@ -295,6 +296,9 @@ mod windows {
             "underline",
             "monochrome_sprite",
             "polychrome_sprite",
+            "kawase_down",
+            "kawase_up",
+            "backdrop_composite",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);

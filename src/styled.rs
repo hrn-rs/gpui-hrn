@@ -1,7 +1,8 @@
+// Modified for gpui-hrn (see NOTICE).
 use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, BorderStyle, CursorStyle,
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontStyle, FontWeight,
-    GridPlacement, Hsla, JustifyContent, Length, SharedString, StrikethroughStyle, StyleRefinement,
+    GridPlacement, Hsla, JustifyContent, Length, Pixels, SharedString, StrikethroughStyle, StyleRefinement,
     TextAlign, TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
@@ -651,6 +652,36 @@ pub trait Styled: Sized {
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);
+        self
+    }
+
+    /// Blurs whatever is painted behind this element with the given radius.
+    fn backdrop_blur(mut self, radius: impl Into<Pixels>) -> Self {
+        self.style().backdrop_blur = Some(radius.into());
+        self
+    }
+
+    /// Sets the saturation of the blurred backdrop: 0.0 is grayscale, 1.0 keeps the colors.
+    fn backdrop_saturation(mut self, saturation: f32) -> Self {
+        self.style().backdrop_saturation = Some(saturation);
+        self
+    }
+
+    /// Sets the tint composited over the blurred backdrop.
+    fn backdrop_tint(mut self, tint: impl Into<Hsla>) -> Self {
+        self.style().backdrop_tint = Some(tint.into());
+        self
+    }
+
+    /// Sets the dithering noise amplitude over the blurred backdrop, about 0.0 to 0.05.
+    fn backdrop_noise(mut self, noise: f32) -> Self {
+        self.style().backdrop_noise = Some(noise);
+        self
+    }
+
+    /// Sets the alpha of the 1px rim of the blurred backdrop, brightest along the top edge.
+    fn backdrop_highlight(mut self, alpha: f32) -> Self {
+        self.style().backdrop_highlight = Some(alpha);
         self
     }
 

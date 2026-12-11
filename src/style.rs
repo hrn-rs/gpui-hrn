@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use std::{
     hash::{Hash, Hasher},
     iter, mem,
@@ -259,6 +260,21 @@ pub struct Style {
 
     /// The opacity of this element
     pub opacity: Option<f32>,
+
+    /// Radius of the blur applied to whatever is painted behind this element
+    pub backdrop_blur: Option<Pixels>,
+
+    /// Saturation of the blurred backdrop, 0.0 is grayscale
+    pub backdrop_saturation: Option<f32>,
+
+    /// Tint composited over the blurred backdrop
+    pub backdrop_tint: Option<Hsla>,
+
+    /// Dithering noise amplitude over the blurred backdrop
+    pub backdrop_noise: Option<f32>,
+
+    /// Alpha of the 1px top-lit rim of the blurred backdrop
+    pub backdrop_highlight: Option<f32>,
 
     /// The grid columns of this element
     /// Equivalent to the Tailwind `grid-cols-<number>`
@@ -626,6 +642,18 @@ impl Style {
 
         window.paint_shadows(bounds, corner_radii, &self.box_shadow);
 
+        if let Some(radius) = self.backdrop_blur {
+            window.paint_backdrop_blur(crate::PaintBackdropBlur {
+                bounds,
+                corner_radii,
+                radius,
+                saturation: self.backdrop_saturation.unwrap_or(1.0),
+                tint: self.backdrop_tint.unwrap_or_default(),
+                noise: self.backdrop_noise.unwrap_or(0.0),
+                highlight: self.backdrop_highlight.unwrap_or(0.0),
+            });
+        }
+
         let background_color = self.background.as_ref().and_then(Fill::color);
         if background_color.is_some_and(|color| !color.is_transparent()) {
             let mut border_color = match background_color {
@@ -769,6 +797,11 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            backdrop_blur: None,
+            backdrop_saturation: None,
+            backdrop_tint: None,
+            backdrop_noise: None,
+            backdrop_highlight: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

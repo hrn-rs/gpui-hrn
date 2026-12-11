@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 // Doing `if let` gives you nice scoping with passes/encoders
 #![allow(irrefutable_let_patterns)]
 
@@ -813,6 +814,8 @@ impl BladeRenderer {
                     );
                     encoder.draw(0, 4, 0, sprites.len() as u32);
                 }
+                // Backdrop blur is implemented in the DirectX renderer only.
+                PrimitiveBatch::BackdropBlurs(_) => {}
                 PrimitiveBatch::Surfaces(surfaces) => {
                     let mut _encoder = pass.with(&self.pipelines.surfaces);
 

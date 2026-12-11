@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
 #![allow(clippy::type_complexity)] // Not useful, GPUI makes heavy use of callbacks
@@ -22,6 +23,7 @@ mod elements;
 mod executor;
 mod geometry;
 mod global;
+mod gpu_timing;
 mod input;
 mod inspector;
 mod interactive;
@@ -88,6 +90,7 @@ pub use keymap::*;
 pub use path_builder::*;
 pub use platform::*;
 pub use refineable::*;
+pub use gpu_timing::{GpuFrameTiming, set_gpu_timing_enabled, take_gpu_timings};
 pub use scene::*;
 pub use shared_string::*;
 pub use shared_uri::*;

@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use super::metal_atlas::MetalAtlas;
 use crate::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, MonochromeSprite, PaintSurface,
@@ -522,6 +523,8 @@ impl MetalRenderer {
                     viewport_size,
                     command_encoder,
                 ),
+                // Backdrop blur is implemented in the DirectX renderer only.
+                PrimitiveBatch::BackdropBlurs(_) => true,
             };
             if !ok {
                 command_encoder.end_encoding();

@@ -31,6 +31,9 @@ pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSI
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
 const PATH_MULTISAMPLE_COUNT: u32 = 4;
+// Blur chain: full-res copy plus up to four half-res levels (1/2 .. 1/16).
+const MAX_BLUR_LEVELS: usize = 4;
+const BLUR_LEVEL_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 pub(crate) struct FontInfo {
     pub gamma_ratios: [f32; 4],
@@ -46,6 +49,7 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
+    gpu_timer: Option<GpuTimer>,
 }
 
 /// Direct3D objects
@@ -70,6 +74,9 @@ struct DirectXResources {
     path_intermediate_msaa_texture: ID3D11Texture2D,
     path_intermediate_msaa_view: [Option<ID3D11RenderTargetView>; 1],
 
+    // Backdrop blur textures, created on the first blur and dropped on resize
+    blur_chain: Option<BlurChain>,
+
     // Cached window size and viewport
     width: u32,
     height: u32,
@@ -84,6 +91,107 @@ struct DirectXRenderPipelines {
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    blur: BlurPipelines,
+}
+
+struct BlurPipelines {
+    down_vertex: ID3D11VertexShader,
+    down_fragment: ID3D11PixelShader,
+    up_vertex: ID3D11VertexShader,
+    up_fragment: ID3D11PixelShader,
+    composite: PipelineState<BackdropBlur>,
+    params_buffer: [Option<ID3D11Buffer>; 1],
+    clamp_sampler: [Option<ID3D11SamplerState>; 1],
+    opaque_blend: ID3D11BlendState,
+}
+
+struct BlurLevel {
+    texture: ID3D11Texture2D,
+    rtv: [Option<ID3D11RenderTargetView>; 1],
+    srv: [Option<ID3D11ShaderResourceView>; 1],
+    width: u32,
+    height: u32,
+}
+
+struct BlurChain {
+    sharp: ID3D11Texture2D,
+    sharp_srv: [Option<ID3D11ShaderResourceView>; 1],
+    levels: Vec<BlurLevel>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct BlurPassParams {
+    dest_rect: [f32; 4],
+    dest_size: [f32; 2],
+    src_texel: [f32; 2],
+    src_uv_min: [f32; 2],
+    src_uv_max: [f32; 2],
+    offset: f32,
+    src_scale: f32,
+    blur_index: u32,
+    _pad: u32,
+}
+
+/// Integer pixel rect, `[x0, x1) x [y0, y1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelRect {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl PixelRect {
+    fn half(self, width: u32, height: u32) -> Self {
+        Self {
+            x0: self.x0 / 2,
+            y0: self.y0 / 2,
+            x1: self.x1.div_ceil(2).min(width),
+            y1: self.y1.div_ceil(2).min(height),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+}
+
+/// Number of half-res levels and the Kawase offset for a blur radius in device pixels.
+/// Each level roughly doubles the reach; the offset fine-tunes between powers of two.
+fn blur_levels_and_offset(radius: f32) -> (usize, f32) {
+    let radius = radius.max(1.0);
+    let levels = (radius.log2() - 1.0)
+        .round()
+        .clamp(1.0, MAX_BLUR_LEVELS as f32) as usize;
+    let offset = (radius / (1u32 << (levels + 1)) as f32).clamp(0.5, 3.0);
+    (levels, offset)
+}
+
+/// Region of the render target that a blur reads: bounds and mask, padded by the reach of
+/// the Kawase chain and aligned to the coarsest level so every level maps to whole texels.
+fn blur_read_rect(
+    blur: &BackdropBlur,
+    levels: usize,
+    offset: f32,
+    width: u32,
+    height: u32,
+) -> Option<PixelRect> {
+    let visible = blur.bounds.intersect(&blur.content_mask.bounds);
+    if visible.size.width.0 <= 0.0 || visible.size.height.0 <= 0.0 {
+        return None;
+    }
+    let align = 1u32 << levels;
+    let pad = (offset + 1.0) * (1u32 << (levels + 1)) as f32;
+    let align_down = |v: f32| ((v.max(0.0) as u32) / align) * align;
+    let align_up = |v: f32, max: u32| ((v.max(0.0).ceil() as u32).div_ceil(align) * align).min(max);
+    let rect = PixelRect {
+        x0: align_down(visible.origin.x.0 - pad),
+        y0: align_down(visible.origin.y.0 - pad),
+        x1: align_up(visible.origin.x.0 + visible.size.width.0 + pad, width),
+        y1: align_up(visible.origin.y.0 + visible.size.height.0 + pad, height),
+    };
+    (!rect.is_empty()).then_some(rect)
 }
 
 struct DirectXGlobalElements {
@@ -165,6 +273,7 @@ impl DirectXRenderer {
             pipelines,
             direct_composition,
             font_info: Self::get_font_info(),
+            gpu_timer: None,
         })
     }
 
@@ -244,6 +353,7 @@ impl DirectXRenderer {
                 .log_err();
 
             drop(self.direct_composition.take());
+            drop(self.gpu_timer.take());
             ManuallyDrop::drop(&mut self.devices);
         }
 
@@ -286,6 +396,16 @@ impl DirectXRenderer {
 
     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
         self.pre_draw()?;
+        if crate::gpu_timing::gpu_timing_enabled() {
+            if self.gpu_timer.is_none() {
+                self.gpu_timer = GpuTimer::new(&self.devices.device).log_err();
+            }
+        } else {
+            self.gpu_timer = None;
+        }
+        if let Some(timer) = self.gpu_timer.as_mut() {
+            timer.begin_frame(&self.devices.device_context);
+        }
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
@@ -304,6 +424,7 @@ impl DirectXRenderer {
                     sprites,
                 } => self.draw_polychrome_sprites(texture_id, sprites),
                 PrimitiveBatch::Surfaces(surfaces) => self.draw_surfaces(surfaces),
+                PrimitiveBatch::BackdropBlurs(blurs) => self.draw_backdrop_blurs(blurs),
             }.context(format!("scene too large: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                     scene.paths.len(),
                     scene.shadows.len(),
@@ -312,6 +433,9 @@ impl DirectXRenderer {
                     scene.monochrome_sprites.len(),
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),))?;
+        }
+        if let Some(timer) = self.gpu_timer.as_mut() {
+            timer.end_frame(&self.devices.device_context);
         }
         self.present()
     }
@@ -347,6 +471,7 @@ impl DirectXRenderer {
                 .context("Failed to resize swap chain")?;
         }
 
+        self.resources.blur_chain = None;
         self.resources
             .recreate_resources(&self.devices, width, height)?;
         unsafe {
@@ -501,6 +626,139 @@ impl DirectXRenderer {
             &self.globals.sampler,
             sprites.len() as u32,
         )
+    }
+
+    fn draw_backdrop_blurs(&mut self, blurs: &[BackdropBlur]) -> Result<()> {
+        if blurs.is_empty() {
+            return Ok(());
+        }
+        let width = self.resources.width;
+        let height = self.resources.height;
+        if self.resources.blur_chain.is_none() {
+            self.resources.blur_chain = Some(BlurChain::new(&self.devices.device, width, height)?);
+        }
+        self.pipelines.blur.composite.update_buffer(
+            &self.devices.device,
+            &self.devices.device_context,
+            blurs,
+        )?;
+
+        let context = &self.devices.device_context;
+        let chain = self.resources.blur_chain.as_ref().unwrap();
+        let blur = &self.pipelines.blur;
+        let mut regions = 0;
+
+        for (index, primitive) in blurs.iter().enumerate() {
+            let (levels, offset) = blur_levels_and_offset(primitive.blur_radius.0);
+            let Some(read_rect) = blur_read_rect(primitive, levels, offset, width, height) else {
+                continue;
+            };
+            if let Some(timer) = self.gpu_timer.as_mut() {
+                timer.begin_blur(context);
+            }
+            regions += 1;
+
+            unsafe {
+                context.CopySubresourceRegion(
+                    &chain.sharp,
+                    0,
+                    read_rect.x0,
+                    read_rect.y0,
+                    0,
+                    &*self.resources.render_target,
+                    0,
+                    Some(&D3D11_BOX {
+                        left: read_rect.x0,
+                        top: read_rect.y0,
+                        front: 0,
+                        right: read_rect.x1,
+                        bottom: read_rect.y1,
+                        back: 1,
+                    }),
+                );
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                context.OMSetBlendState(&blur.opaque_blend, None, 0xFFFFFFFF);
+                context.PSSetSamplers(0, Some(&blur.clamp_sampler));
+                context.VSSetConstantBuffers(1, Some(&blur.params_buffer));
+                context.PSSetConstantBuffers(1, Some(&blur.params_buffer));
+            }
+
+            // Down: sharp -> 1/2 -> ... -> 1/2^levels.
+            let mut src_srv = &chain.sharp_srv;
+            let (mut src_width, mut src_height, mut src_rect) = (width, height, read_rect);
+            let mut level_rects = [read_rect; MAX_BLUR_LEVELS];
+            for level in 0..levels {
+                let dest = &chain.levels[level];
+                let dest_rect = src_rect.half(dest.width, dest.height);
+                level_rects[level] = dest_rect;
+                blur.run_pass(
+                    context, false, dest, dest_rect, src_srv, src_width, src_height, src_rect, 2.0,
+                    offset,
+                )?;
+                src_srv = &dest.srv;
+                (src_width, src_height, src_rect) = (dest.width, dest.height, dest_rect);
+            }
+            // Up: 1/2^levels -> ... -> 1/2. The last step happens in the composite.
+            for level in (1..levels).rev() {
+                let src = &chain.levels[level];
+                let dest = &chain.levels[level - 1];
+                blur.run_pass(
+                    context,
+                    true,
+                    dest,
+                    level_rects[level - 1],
+                    &src.srv,
+                    src.width,
+                    src.height,
+                    level_rects[level],
+                    0.5,
+                    offset,
+                )?;
+            }
+
+            let half = &chain.levels[0];
+            blur.write_params(
+                context,
+                &blur_pass_params(
+                    [0.0, 0.0, width as f32, height as f32],
+                    width,
+                    height,
+                    half.width,
+                    half.height,
+                    level_rects[0],
+                    0.5,
+                    offset,
+                    index as u32,
+                ),
+            )?;
+            unsafe {
+                context.OMSetRenderTargets(Some(&self.resources.render_target_view), None);
+                context.RSSetViewports(Some(&self.resources.viewport));
+                context.VSSetShader(&blur.composite.vertex, None);
+                context.PSSetShader(&blur.composite.fragment, None);
+                context.VSSetConstantBuffers(0, Some(&self.globals.global_params_buffer));
+                context.PSSetConstantBuffers(0, Some(&self.globals.global_params_buffer));
+                context.VSSetShaderResources(1, Some(&blur.composite.view));
+                context.PSSetShaderResources(1, Some(&blur.composite.view));
+                context.PSSetShaderResources(0, Some(&half.srv));
+                context.PSSetShaderResources(2, Some(&chain.sharp_srv));
+                context.Draw(4, 0);
+                context.PSSetShaderResources(0, Some(&[None]));
+                context.PSSetShaderResources(2, Some(&[None]));
+            }
+            if let Some(timer) = self.gpu_timer.as_mut() {
+                timer.end_blur(context);
+            }
+        }
+
+        if let Some(timer) = self.gpu_timer.as_mut() {
+            timer.add_regions(regions);
+        }
+        unsafe {
+            context.OMSetRenderTargets(Some(&self.resources.render_target_view), None);
+            context.RSSetViewports(Some(&self.resources.viewport));
+        }
+        Ok(())
     }
 
     fn draw_underlines(&mut self, underlines: &[Underline]) -> Result<()> {
@@ -691,6 +949,7 @@ impl DirectXResources {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_view,
             path_intermediate_srv,
+            blur_chain: None,
             viewport,
             width,
             height,
@@ -776,6 +1035,8 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
 
+        let blur = BlurPipelines::new(device)?;
+
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
@@ -784,6 +1045,413 @@ impl DirectXRenderPipelines {
             underline_pipeline,
             mono_sprites,
             poly_sprites,
+            blur,
+        })
+    }
+}
+
+impl BlurPipelines {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let shader = |module, target| -> Result<Vec<u8>> {
+            Ok(RawShaderBytes::new(module, target)?.as_bytes().to_vec())
+        };
+        let down_vertex = create_vertex_shader(
+            device,
+            &shader(ShaderModule::KawaseDown, ShaderTarget::Vertex)?,
+        )?;
+        let down_fragment = create_fragment_shader(
+            device,
+            &shader(ShaderModule::KawaseDown, ShaderTarget::Fragment)?,
+        )?;
+        let up_vertex = create_vertex_shader(
+            device,
+            &shader(ShaderModule::KawaseUp, ShaderTarget::Vertex)?,
+        )?;
+        let up_fragment = create_fragment_shader(
+            device,
+            &shader(ShaderModule::KawaseUp, ShaderTarget::Fragment)?,
+        )?;
+        let opaque_blend = create_opaque_blend_state(device)?;
+        let composite = PipelineState::new(
+            device,
+            "backdrop_composite_pipeline",
+            ShaderModule::BackdropComposite,
+            4,
+            opaque_blend.clone(),
+        )?;
+        let params_buffer = unsafe {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: std::mem::size_of::<BlurPassParams>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut buffer = None;
+            device.CreateBuffer(&desc, None, Some(&mut buffer))?;
+            [buffer]
+        };
+        let clamp_sampler = unsafe {
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: D3D11_FLOAT32_MAX,
+            };
+            let mut output = None;
+            device.CreateSamplerState(&desc, Some(&mut output))?;
+            [output]
+        };
+        Ok(Self {
+            down_vertex,
+            down_fragment,
+            up_vertex,
+            up_fragment,
+            composite,
+            params_buffer,
+            clamp_sampler,
+            opaque_blend,
+        })
+    }
+
+    fn write_params(&self, context: &ID3D11DeviceContext, params: &BlurPassParams) -> Result<()> {
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(
+                self.params_buffer[0].as_ref().unwrap(),
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )?;
+            std::ptr::write(mapped.pData as *mut BlurPassParams, *params);
+            context.Unmap(self.params_buffer[0].as_ref().unwrap(), 0);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pass(
+        &self,
+        context: &ID3D11DeviceContext,
+        up: bool,
+        dest: &BlurLevel,
+        dest_rect: PixelRect,
+        src_srv: &[Option<ID3D11ShaderResourceView>; 1],
+        src_width: u32,
+        src_height: u32,
+        src_rect: PixelRect,
+        src_scale: f32,
+        offset: f32,
+    ) -> Result<()> {
+        if dest_rect.is_empty() {
+            return Ok(());
+        }
+        self.write_params(
+            context,
+            &blur_pass_params(
+                [
+                    dest_rect.x0 as f32,
+                    dest_rect.y0 as f32,
+                    (dest_rect.x1 - dest_rect.x0) as f32,
+                    (dest_rect.y1 - dest_rect.y0) as f32,
+                ],
+                dest.width,
+                dest.height,
+                src_width,
+                src_height,
+                src_rect,
+                src_scale,
+                offset,
+                0,
+            ),
+        )?;
+        unsafe {
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(Some(&dest.rtv), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: dest.width as f32,
+                Height: dest.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            if up {
+                context.VSSetShader(&self.up_vertex, None);
+                context.PSSetShader(&self.up_fragment, None);
+            } else {
+                context.VSSetShader(&self.down_vertex, None);
+                context.PSSetShader(&self.down_fragment, None);
+            }
+            context.PSSetShaderResources(0, Some(src_srv));
+            context.Draw(4, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blur_pass_params(
+    dest_rect: [f32; 4],
+    dest_width: u32,
+    dest_height: u32,
+    src_width: u32,
+    src_height: u32,
+    src_rect: PixelRect,
+    src_scale: f32,
+    offset: f32,
+    blur_index: u32,
+) -> BlurPassParams {
+    let (sw, sh) = (src_width as f32, src_height as f32);
+    BlurPassParams {
+        dest_rect,
+        dest_size: [dest_width as f32, dest_height as f32],
+        src_texel: [1.0 / sw, 1.0 / sh],
+        src_uv_min: [
+            (src_rect.x0 as f32 + 0.5) / sw,
+            (src_rect.y0 as f32 + 0.5) / sh,
+        ],
+        src_uv_max: [
+            (src_rect.x1 as f32 - 0.5) / sw,
+            (src_rect.y1 as f32 - 0.5) / sh,
+        ],
+        offset,
+        src_scale,
+        blur_index,
+        _pad: 0,
+    }
+}
+
+impl BlurChain {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let texture =
+            |width: u32, height: u32, format: DXGI_FORMAT, bind: u32| -> Result<ID3D11Texture2D> {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: bind,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut output = None;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut output))? };
+                Ok(output.unwrap())
+            };
+        let srv = |texture: &ID3D11Texture2D| -> Result<[Option<ID3D11ShaderResourceView>; 1]> {
+            let mut view = None;
+            unsafe { device.CreateShaderResourceView(texture, None, Some(&mut view))? };
+            Ok([view])
+        };
+
+        // Same format as the swap chain so CopySubresourceRegion is legal.
+        let sharp = texture(
+            width,
+            height,
+            RENDER_TARGET_FORMAT,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        )?;
+        let sharp_srv = srv(&sharp)?;
+        let mut levels = Vec::with_capacity(MAX_BLUR_LEVELS);
+        let (mut level_width, mut level_height) = (width, height);
+        for _ in 0..MAX_BLUR_LEVELS {
+            level_width = level_width.div_ceil(2).max(1);
+            level_height = level_height.div_ceil(2).max(1);
+            let texture = texture(
+                level_width,
+                level_height,
+                BLUR_LEVEL_FORMAT,
+                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            )?;
+            let mut rtv = None;
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv))? };
+            let srv = srv(&texture)?;
+            levels.push(BlurLevel {
+                texture,
+                rtv: [rtv],
+                srv,
+                width: level_width,
+                height: level_height,
+            });
+        }
+        Ok(Self {
+            sharp,
+            sharp_srv,
+            levels,
+        })
+    }
+}
+
+const GPU_TIMER_FRAMES: usize = 6;
+const GPU_TIMER_MAX_BLURS: usize = 8;
+const GPU_TIMESTAMP_UNSET: u64 = u64::MAX;
+
+struct GpuTimerFrame {
+    disjoint: ID3D11Query,
+    frame_begin: ID3D11Query,
+    frame_end: ID3D11Query,
+    blur_queries: Vec<(ID3D11Query, ID3D11Query)>,
+    blurs_used: usize,
+    regions: u32,
+    pending: bool,
+}
+
+/// Timestamp queries around each frame and each blur region, read back a few frames later
+/// with `DONOTFLUSH` so the CPU never waits on the GPU.
+struct GpuTimer {
+    frames: Vec<GpuTimerFrame>,
+    current: usize,
+    in_frame: bool,
+}
+
+impl GpuTimer {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let query = |kind: D3D11_QUERY| -> Result<ID3D11Query> {
+            let desc = D3D11_QUERY_DESC {
+                Query: kind,
+                MiscFlags: 0,
+            };
+            let mut output = None;
+            unsafe { device.CreateQuery(&desc, Some(&mut output))? };
+            Ok(output.unwrap())
+        };
+        let mut frames = Vec::with_capacity(GPU_TIMER_FRAMES);
+        for _ in 0..GPU_TIMER_FRAMES {
+            let mut blur_queries = Vec::with_capacity(GPU_TIMER_MAX_BLURS);
+            for _ in 0..GPU_TIMER_MAX_BLURS {
+                blur_queries.push((query(D3D11_QUERY_TIMESTAMP)?, query(D3D11_QUERY_TIMESTAMP)?));
+            }
+            frames.push(GpuTimerFrame {
+                disjoint: query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+                frame_begin: query(D3D11_QUERY_TIMESTAMP)?,
+                frame_end: query(D3D11_QUERY_TIMESTAMP)?,
+                blur_queries,
+                blurs_used: 0,
+                regions: 0,
+                pending: false,
+            });
+        }
+        Ok(Self {
+            frames,
+            current: 0,
+            in_frame: false,
+        })
+    }
+
+    fn begin_frame(&mut self, context: &ID3D11DeviceContext) {
+        for frame in &mut self.frames {
+            if frame.pending
+                && let Some(timing) = frame.collect(context)
+            {
+                frame.pending = false;
+                crate::gpu_timing::push_gpu_timing(timing);
+            }
+        }
+        let frame = &mut self.frames[self.current];
+        // Not ready after a full ring: drop the sample and reuse the queries.
+        frame.pending = false;
+        frame.blurs_used = 0;
+        frame.regions = 0;
+        unsafe {
+            context.Begin(&frame.disjoint);
+            context.End(&frame.frame_begin);
+        }
+        self.in_frame = true;
+    }
+
+    fn begin_blur(&mut self, context: &ID3D11DeviceContext) {
+        let frame = &self.frames[self.current];
+        if self.in_frame && frame.blurs_used < GPU_TIMER_MAX_BLURS {
+            unsafe { context.End(&frame.blur_queries[frame.blurs_used].0) };
+        }
+    }
+
+    fn end_blur(&mut self, context: &ID3D11DeviceContext) {
+        let frame = &mut self.frames[self.current];
+        if self.in_frame && frame.blurs_used < GPU_TIMER_MAX_BLURS {
+            unsafe { context.End(&frame.blur_queries[frame.blurs_used].1) };
+            frame.blurs_used += 1;
+        }
+    }
+
+    fn add_regions(&mut self, regions: u32) {
+        self.frames[self.current].regions += regions;
+    }
+
+    fn end_frame(&mut self, context: &ID3D11DeviceContext) {
+        if !self.in_frame {
+            return;
+        }
+        let frame = &mut self.frames[self.current];
+        unsafe {
+            context.End(&frame.frame_end);
+            context.End(&frame.disjoint);
+        }
+        frame.pending = true;
+        self.in_frame = false;
+        self.current = (self.current + 1) % self.frames.len();
+    }
+}
+
+impl GpuTimerFrame {
+    fn collect(&self, context: &ID3D11DeviceContext) -> Option<GpuFrameTiming> {
+        let mut disjoint = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+        unsafe {
+            context
+                .GetData(
+                    &self.disjoint,
+                    Some(&mut disjoint as *mut _ as *mut _),
+                    std::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                )
+                .ok()?;
+        }
+        // GetData returns S_FALSE (still Ok) until the data is ready and leaves it untouched.
+        if disjoint.Frequency == 0 {
+            return None;
+        }
+        let read = |query: &ID3D11Query| -> Option<u64> {
+            let mut value = GPU_TIMESTAMP_UNSET;
+            unsafe {
+                context
+                    .GetData(
+                        query,
+                        Some(&mut value as *mut _ as *mut _),
+                        std::mem::size_of::<u64>() as u32,
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                    )
+                    .ok()?;
+            }
+            (value != GPU_TIMESTAMP_UNSET).then_some(value)
+        };
+        let ticks_to_ms = |ticks: u64| ticks as f64 * 1000.0 / disjoint.Frequency as f64;
+        let frame_ticks = read(&self.frame_end)?.saturating_sub(read(&self.frame_begin)?);
+        let mut blur_ticks = 0u64;
+        for (begin, end) in &self.blur_queries[..self.blurs_used] {
+            blur_ticks += read(end)?.saturating_sub(read(begin)?);
+        }
+        if disjoint.Disjoint.as_bool() {
+            return None;
+        }
+        Some(GpuFrameTiming {
+            frame_ms: ticks_to_ms(frame_ticks) as f32,
+            backdrop_blur_ms: ticks_to_ms(blur_ticks) as f32,
+            backdrop_blur_regions: self.regions,
         })
     }
 }
@@ -1252,6 +1920,19 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     }
 }
 
+/// Blending off: the backdrop composite writes the final premultiplied pixel itself.
+#[inline]
+fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = false.into();
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
 #[inline]
 fn create_blend_state_for_path_rasterization(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     // If the feature level is set to greater than D3D_FEATURE_LEVEL_9_3, the display
@@ -1411,6 +2092,9 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         PolychromeSprite,
         EmojiRasterization,
+        KawaseDown,
+        KawaseUp,
+        BackdropComposite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1483,6 +2167,18 @@ pub(crate) mod shader_resources {
                 ShaderModule::EmojiRasterization => match target {
                     ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
                     ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
+                },
+                ShaderModule::KawaseDown => match target {
+                    ShaderTarget::Vertex => KAWASE_DOWN_VERTEX_BYTES,
+                    ShaderTarget::Fragment => KAWASE_DOWN_FRAGMENT_BYTES,
+                },
+                ShaderModule::KawaseUp => match target {
+                    ShaderTarget::Vertex => KAWASE_UP_VERTEX_BYTES,
+                    ShaderTarget::Fragment => KAWASE_UP_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropComposite => match target {
+                    ShaderTarget::Vertex => BACKDROP_COMPOSITE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_COMPOSITE_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1570,6 +2266,9 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",
+                ShaderModule::KawaseDown => "kawase_down",
+                ShaderModule::KawaseUp => "kawase_up",
+                ShaderModule::BackdropComposite => "backdrop_composite",
             }
         }
     }
@@ -1762,9 +2461,7 @@ mod dxgi {
 mod blend_tests {
     use super::*;
     use windows::{
-        Win32::Foundation::HMODULE,
-        Win32::Graphics::Direct3D::Fxc::D3DCompile,
-        core::PCSTR,
+        Win32::Foundation::HMODULE, Win32::Graphics::Direct3D::Fxc::D3DCompile, core::PCSTR,
     };
 
     const SHADERS: &str = r#"
@@ -1849,7 +2546,9 @@ float4 ps_premultiplied() : SV_Target { return float4(0.5, 0.5, 0.5, 0.5); }
                 MiscFlags: 0,
             };
             let mut target = None;
-            device.CreateTexture2D(&desc, None, Some(&mut target)).unwrap();
+            device
+                .CreateTexture2D(&desc, None, Some(&mut target))
+                .unwrap();
             let target = target.unwrap();
             let mut rtv = None;
             device
@@ -1859,9 +2558,13 @@ float4 ps_premultiplied() : SV_Target { return float4(0.5, 0.5, 0.5, 0.5); }
             let vs_bytes = compile("vs", "vs_4_1");
             let ps_bytes = compile(pixel_shader, "ps_4_1");
             let mut vs = None;
-            device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)).unwrap();
+            device
+                .CreateVertexShader(&vs_bytes, None, Some(&mut vs))
+                .unwrap();
             let mut ps = None;
-            device.CreatePixelShader(&ps_bytes, None, Some(&mut ps)).unwrap();
+            device
+                .CreatePixelShader(&ps_bytes, None, Some(&mut ps))
+                .unwrap();
 
             context.ClearRenderTargetView(rtv.as_ref().unwrap(), &[0.0; 4]);
             context.OMSetRenderTargets(Some(&[rtv]), None);
@@ -1884,7 +2587,9 @@ float4 ps_premultiplied() : SV_Target { return float4(0.5, 0.5, 0.5, 0.5); }
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             let mut staging = None;
-            device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+            device
+                .CreateTexture2D(&desc, None, Some(&mut staging))
+                .unwrap();
             let staging = staging.unwrap();
             context.CopyResource(&staging, &target);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1919,5 +2624,80 @@ float4 ps_premultiplied() : SV_Target { return float4(0.5, 0.5, 0.5, 0.5); }
             create_blend_state_for_path_sprite,
             "ps_premultiplied",
         ));
+    }
+}
+
+#[cfg(test)]
+mod blur_tests {
+    use super::*;
+    use crate::{point, size};
+
+    fn blur(x: f32, y: f32, w: f32, h: f32, radius: f32) -> BackdropBlur {
+        BackdropBlur {
+            bounds: Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(4000.), ScaledPixels(4000.)),
+                ),
+            },
+            blur_radius: ScaledPixels(radius),
+            ..Default::default()
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn levels_grow_with_radius() {
+        assert_eq!(blur_levels_and_offset(4.0).0, 1);
+        assert_eq!(blur_levels_and_offset(16.0).0, 3);
+        assert_eq!(blur_levels_and_offset(48.0).0, 4);
+        assert_eq!(blur_levels_and_offset(400.0).0, MAX_BLUR_LEVELS);
+    }
+
+    #[std::prelude::v1::test]
+    fn read_rect_is_padded_aligned_and_clamped() {
+        let b = blur(100.5, 37.0, 300.0, 120.0, 24.0);
+        let (levels, offset) = blur_levels_and_offset(24.0);
+        let rect = blur_read_rect(&b, levels, offset, 1280, 800).unwrap();
+        let align = 1 << levels;
+        assert_eq!(rect.x0 % align, 0);
+        assert_eq!(rect.y0 % align, 0);
+        assert!(rect.x0 as f32 <= 100.5 && rect.x1 as f32 >= 400.5);
+        assert!(rect.y0 == 0 && rect.y1 as f32 >= 157.0);
+
+        let edge = blur(1200.0, 700.0, 200.0, 200.0, 24.0);
+        let rect = blur_read_rect(&edge, levels, offset, 1280, 800).unwrap();
+        assert_eq!((rect.x1, rect.y1), (1280, 800));
+
+        let outside = blur(2000.0, 2000.0, 10.0, 10.0, 24.0);
+        assert!(blur_read_rect(&outside, levels, offset, 1280, 800).is_none());
+    }
+
+    #[std::prelude::v1::test]
+    fn halving_covers_odd_sizes() {
+        let rect = PixelRect {
+            x0: 0,
+            y0: 4,
+            x1: 1281,
+            y1: 9,
+        };
+        assert_eq!(
+            rect.half(641, 400),
+            PixelRect {
+                x0: 0,
+                y0: 2,
+                x1: 641,
+                y1: 5
+            }
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn pass_params_match_hlsl_cbuffer_size() {
+        assert_eq!(std::mem::size_of::<BlurPassParams>(), 64);
+        assert_eq!(std::mem::size_of::<BackdropBlur>(), 88);
     }
 }

@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 #include "alpha_correction.hlsl"
 
 cbuffer GlobalParams: register(b0) {
@@ -1179,4 +1180,150 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     }
     color.a *= sprite.opacity * saturate(0.5 - distance);
     return color;
+}
+
+/*
+**
+**              Backdrop blur (gpui-hrn)
+**
+*/
+
+// Per-pass parameters for the dual Kawase chain and the composite.
+cbuffer BlurPassParams: register(b1) {
+    float4 blur_dest_rect;  // destination rect in destination pixels: origin.xy, size.zw
+    float2 blur_dest_size;  // destination texture size in pixels
+    float2 blur_src_texel;  // 1 / source texture size
+    float2 blur_src_uv_min; // source samples are clamped to the region that was written
+    float2 blur_src_uv_max;
+    float blur_offset;
+    float blur_src_scale;   // source pixels per destination pixel
+    uint blur_index;
+    uint _blur_pad;
+};
+
+Texture2D<float4> t_backdrop_sharp: register(t2);
+
+struct BlurPassVertexOutput {
+    float4 position: SV_Position;
+    float2 uv: TEXCOORD0;
+};
+
+BlurPassVertexOutput blur_pass_vertex_impl(uint vertex_id) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 position = blur_dest_rect.xy + unit_vertex * blur_dest_rect.zw;
+    BlurPassVertexOutput output;
+    output.position = float4(position / blur_dest_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    output.uv = position * blur_src_scale * blur_src_texel;
+    return output;
+}
+
+float4 blur_sample(float2 uv) {
+    return t_sprite.SampleLevel(s_sprite, clamp(uv, blur_src_uv_min, blur_src_uv_max), 0.0);
+}
+
+float4 kawase_down(float2 uv) {
+    float2 h = blur_src_texel * blur_offset;
+    float4 sum = blur_sample(uv) * 4.0;
+    sum += blur_sample(uv - h);
+    sum += blur_sample(uv + h);
+    sum += blur_sample(uv + float2(h.x, -h.y));
+    sum += blur_sample(uv - float2(h.x, -h.y));
+    return sum / 8.0;
+}
+
+float4 kawase_up(float2 uv) {
+    float2 h = blur_src_texel * 0.5 * blur_offset;
+    float4 sum = blur_sample(uv + float2(-h.x * 2.0, 0.0));
+    sum += blur_sample(uv + float2(-h.x, h.y)) * 2.0;
+    sum += blur_sample(uv + float2(0.0, h.y * 2.0));
+    sum += blur_sample(uv + float2(h.x, h.y)) * 2.0;
+    sum += blur_sample(uv + float2(h.x * 2.0, 0.0));
+    sum += blur_sample(uv + float2(h.x, -h.y)) * 2.0;
+    sum += blur_sample(uv + float2(0.0, -h.y * 2.0));
+    sum += blur_sample(uv + float2(-h.x, -h.y)) * 2.0;
+    return sum / 12.0;
+}
+
+BlurPassVertexOutput kawase_down_vertex(uint vertex_id: SV_VertexID) {
+    return blur_pass_vertex_impl(vertex_id);
+}
+
+float4 kawase_down_fragment(BlurPassVertexOutput input): SV_Target {
+    return kawase_down(input.uv);
+}
+
+BlurPassVertexOutput kawase_up_vertex(uint vertex_id: SV_VertexID) {
+    return blur_pass_vertex_impl(vertex_id);
+}
+
+float4 kawase_up_fragment(BlurPassVertexOutput input): SV_Target {
+    return kawase_up(input.uv);
+}
+
+struct BackdropBlur {
+    uint order;
+    float blur_radius;
+    Bounds bounds;
+    Corners corner_radii;
+    Bounds content_mask;
+    Hsla tint;
+    float saturation;
+    float noise;
+    float opacity;
+    float highlight;
+};
+
+StructuredBuffer<BackdropBlur> backdrop_blurs: register(t1);
+
+struct BackdropVertexOutput {
+    float4 position: SV_Position;
+    float4 clip_distance: SV_ClipDistance;
+};
+
+struct BackdropFragmentInput {
+    float4 position: SV_Position;
+};
+
+// Dave Hoskins' hash without sine.
+float backdrop_hash(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+BackdropVertexOutput backdrop_composite_vertex(uint vertex_id: SV_VertexID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    BackdropBlur blur = backdrop_blurs[blur_index];
+    BackdropVertexOutput output;
+    output.position = to_device_position(unit_vertex, blur.bounds);
+    output.clip_distance = distance_from_clip_rect(unit_vertex, blur.bounds, blur.content_mask);
+    return output;
+}
+
+// Everything here is premultiplied, like the render target.
+float4 backdrop_composite_fragment(BackdropFragmentInput input): SV_Target {
+    BackdropBlur blur = backdrop_blurs[blur_index];
+    float2 position = input.position.xy;
+
+    // Last upsample of the chain goes straight to the render target.
+    float4 blurred = kawase_up(position * blur_src_scale * blur_src_texel);
+
+    float3 color = blurred.a > 0.0001 ? blurred.rgb / blurred.a : float3(0.0, 0.0, 0.0);
+    float luma = dot(color, GRAYSCALE_FACTORS);
+    color = lerp(float3(luma, luma, luma), color, blur.saturation);
+    float4 glass = float4(color * blurred.a, blurred.a);
+
+    float4 tint = hsla_to_rgba(blur.tint);
+    glass = float4(tint.rgb * tint.a + glass.rgb * (1.0 - tint.a), tint.a + glass.a * (1.0 - tint.a));
+    glass.rgb = max(glass.rgb + (backdrop_hash(position) - 0.5) * blur.noise * glass.a, 0.0);
+
+    float distance = quad_sdf(position, blur.bounds, blur.corner_radii);
+    float rim = saturate(1.0 - abs(distance + 0.5));
+    float from_top = saturate((position.y - blur.bounds.origin.y) / max(blur.bounds.size.y * 0.5, 1.0));
+    float rim_alpha = blur.highlight * rim * lerp(1.0, 0.25, from_top);
+    glass = glass * (1.0 - rim_alpha) + rim_alpha;
+
+    float coverage = saturate(0.5 - distance) * blur.opacity;
+    float4 sharp = t_backdrop_sharp.Load(int3(int2(position), 0));
+    return lerp(sharp, glass, coverage);
 }

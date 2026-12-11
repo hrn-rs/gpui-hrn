@@ -1,8 +1,9 @@
+// Modified for gpui-hrn (see NOTICE).
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
+    AsyncWindowContext, AvailableSpace, BackdropBlur, Background, BorderStyle, Bounds, BoxShadow, Capslock,
     Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
     DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
     FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, IsZero,
@@ -2827,6 +2828,38 @@ impl Window {
         }
     }
 
+    /// Blur what was painted below `blur.bounds` so far in this frame and composite it back
+    /// with desaturation, tint, dithering and a top-lit rim. Paint it before the panel's own
+    /// background so the panel and its children land on top of the blurred backdrop.
+    ///
+    /// Opacity of ancestors scales the whole effect; animate `tint` alpha instead of the
+    /// parent's opacity for glass that fades in. Only the DirectX renderer blurs; other
+    /// renderers ignore this primitive.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop_blur(&mut self, blur: PaintBackdropBlur) {
+        self.invalidator.debug_assert_paint();
+        if blur.radius <= Pixels::ZERO {
+            return;
+        }
+
+        let scale_factor = self.scale_factor();
+        let content_mask = self.content_mask();
+        let opacity = self.element_opacity();
+        self.next_frame.scene.insert_primitive(BackdropBlur {
+            order: 0,
+            blur_radius: blur.radius.scale(scale_factor),
+            bounds: blur.bounds.scale(scale_factor),
+            corner_radii: blur.corner_radii.scale(scale_factor),
+            content_mask: content_mask.scale(scale_factor),
+            tint: blur.tint,
+            saturation: blur.saturation,
+            noise: blur.noise,
+            opacity,
+            highlight: blur.highlight,
+        });
+    }
+
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
     /// see [`fill`], [`outline`], and [`quad`] to construct this type.
@@ -5000,6 +5033,40 @@ impl<T: Into<SharedString>> From<(ElementId, T)> for ElementId {
 impl From<&'static core::panic::Location<'static>> for ElementId {
     fn from(location: &'static core::panic::Location<'static>) -> Self {
         ElementId::CodeLocation(*location)
+    }
+}
+
+/// A backdrop blur region. Passed as an argument to [`Window::paint_backdrop_blur`].
+#[derive(Clone, Debug)]
+pub struct PaintBackdropBlur {
+    /// Region whose backdrop is blurred.
+    pub bounds: Bounds<Pixels>,
+    /// Corner radii of the region.
+    pub corner_radii: Corners<Pixels>,
+    /// Approximate blur radius.
+    pub radius: Pixels,
+    /// 0.0 is grayscale, 1.0 keeps the original colors.
+    pub saturation: f32,
+    /// Color composited over the blurred backdrop.
+    pub tint: Hsla,
+    /// Amplitude of the dithering noise, about 0.0 to 0.05.
+    pub noise: f32,
+    /// Alpha of the 1px rim, brightest along the top edge.
+    pub highlight: f32,
+}
+
+impl PaintBackdropBlur {
+    /// A backdrop blur over `bounds` with the given radius, original saturation, no tint.
+    pub fn new(bounds: Bounds<Pixels>, radius: Pixels) -> Self {
+        Self {
+            bounds,
+            corner_radii: Corners::default(),
+            radius,
+            saturation: 1.0,
+            tint: Hsla::transparent_black(),
+            noise: 0.0,
+            highlight: 0.0,
+        }
     }
 }
 
