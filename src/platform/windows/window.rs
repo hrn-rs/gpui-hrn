@@ -468,13 +468,14 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         configure_dwm_dark_mode(hwnd, appearance);
         this.state.borrow_mut().border_offset.update(hwnd)?;
-        let placement = retrieve_window_placement(
+        let mut placement = retrieve_window_placement(
             hwnd,
             display,
             params.bounds,
             this.state.borrow().scale_factor,
             this.state.borrow().border_offset,
         )?;
+        placement.showCmd = show_command(params.focus);
         if params.show {
             unsafe { SetWindowPlacement(hwnd, &placement)? };
         } else {
@@ -1316,6 +1317,15 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
+/// `WindowOptions::focus: false` opens the window behind whatever has the foreground.
+fn show_command(focus: bool) -> u32 {
+    if focus {
+        SW_SHOWNORMAL.0 as u32
+    } else {
+        SW_SHOWNOACTIVATE.0 as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backdrop {
     /// A DWM system backdrop (Mica, Mica Alt, Acrylic) behind the whole client area.
@@ -1496,6 +1506,13 @@ mod tests {
     use crate::{DevicePixels, MouseButton, WindowBackgroundAppearance, point};
     use std::time::Duration;
     use windows::Win32::Graphics::Dwm::*;
+
+    #[test]
+    fn unfocused_windows_open_without_activation() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, SW_SHOWNORMAL};
+        assert_eq!(super::show_command(true), SW_SHOWNORMAL.0 as u32);
+        assert_eq!(super::show_command(false), SW_SHOWNOACTIVATE.0 as u32);
+    }
 
     #[test]
     fn remote_sessions_get_plain_glass_instead_of_a_backdrop_material() {
