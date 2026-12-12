@@ -1374,11 +1374,11 @@ pub(crate) fn apply_background_appearance(
         Backdrop::System(kind) => {
             // An accent policy left over from `Blurred` draws on top of the DWM backdrop.
             set_window_composition_attribute(hwnd, None, 0);
-            set_system_backdrop(hwnd, kind, dark);
+            set_system_backdrop(hwnd, kind, backdrop_margins(Backdrop::System(kind)), dark);
         }
         Backdrop::Glass => {
             set_window_composition_attribute(hwnd, None, 0);
-            set_system_backdrop(hwnd, DWMSBT_NONE, dark);
+            set_system_backdrop(hwnd, DWMSBT_NONE, backdrop_margins(Backdrop::Glass), dark);
         }
         Backdrop::Legacy => {
             clear_system_backdrop(hwnd);
@@ -1412,15 +1412,24 @@ fn windows_build_number() -> u32 {
     }
 }
 
-fn set_system_backdrop(hwnd: HWND, kind: DWM_SYSTEMBACKDROP_TYPE, dark: bool) {
-    // -1 margins turn the whole client area into "sheet of glass", so every transparent pixel
-    // of the composition swap chain shows the backdrop.
-    let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
+/// -1 margins turn the whole client area into a "sheet of glass", so transparent pixels of the
+/// composition swap chain show the backdrop material. With no material DWM paints that glass
+/// solid black, which flattened the swap chain alpha over remote desktop, so plain glass keeps
+/// zero margins and lets the swap chain compose straight onto the desktop.
+fn backdrop_margins(backdrop: Backdrop) -> MARGINS {
+    let extent = match backdrop {
+        Backdrop::System(_) => -1,
+        Backdrop::Glass | Backdrop::Legacy => 0,
     };
+    MARGINS {
+        cxLeftWidth: extent,
+        cxRightWidth: extent,
+        cyTopHeight: extent,
+        cyBottomHeight: extent,
+    }
+}
+
+fn set_system_backdrop(hwnd: HWND, kind: DWM_SYSTEMBACKDROP_TYPE, margins: MARGINS, dark: bool) {
     let dark = BOOL::from(dark);
     unsafe {
         DwmExtendFrameIntoClientArea(hwnd, &margins).log_err();
@@ -1531,6 +1540,30 @@ mod tests {
         assert_eq!(
             choose_backdrop(WindowBackgroundAppearance::Opaque, win11, true),
             Backdrop::Legacy
+        );
+    }
+
+    #[test]
+    fn only_backdrop_materials_extend_the_frame_over_the_client_area() {
+        let glass = super::backdrop_margins(Backdrop::Glass);
+        assert_eq!(
+            (
+                glass.cxLeftWidth,
+                glass.cxRightWidth,
+                glass.cyTopHeight,
+                glass.cyBottomHeight
+            ),
+            (0, 0, 0, 0)
+        );
+        let acrylic = super::backdrop_margins(Backdrop::System(DWMSBT_TRANSIENTWINDOW));
+        assert_eq!(
+            (
+                acrylic.cxLeftWidth,
+                acrylic.cxRightWidth,
+                acrylic.cyTopHeight,
+                acrylic.cyBottomHeight
+            ),
+            (-1, -1, -1, -1)
         );
     }
 
