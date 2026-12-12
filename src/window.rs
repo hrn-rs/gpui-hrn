@@ -1136,8 +1136,13 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
+                        // Ask the platform for the live cursor: the hit test arrives before the
+                        // mouse move that would refresh `mouse_hit_test`, so the cached one lags
+                        // a move behind when the cursor first enters the titlebar.
+                        let position = window.platform_window.mouse_position();
+                        let hit = window.rendered_frame.hit_test(position);
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
+                            if hit.ids.contains(&hitbox.id) {
                                 return Some(*area);
                             }
                         }

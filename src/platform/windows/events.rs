@@ -30,6 +30,62 @@ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
 
+/// Decides `WM_NCHITTEST` for a frameless window. `resize_edge` carries the default window
+/// proc answer plus whether the cursor sits in the top frame band; it is `None` when the
+/// window is maximized or keeps the system title bar. Resize edges win over app drag areas,
+/// so the strip above a custom titlebar still resizes.
+pub(crate) fn resolve_hit_test(
+    hide_title_bar: bool,
+    resize_edge: Option<(u32, bool)>,
+    control: Option<WindowControlArea>,
+) -> Option<u32> {
+    if let Some((hit, in_top_band)) = resize_edge {
+        if matches!(
+            hit,
+            HTRIGHT
+                | HTLEFT
+                | HTTOPLEFT
+                | HTTOP
+                | HTTOPRIGHT
+                | HTBOTTOMRIGHT
+                | HTBOTTOM
+                | HTBOTTOMLEFT
+        ) {
+            return Some(hit);
+        }
+        if in_top_band && control != Some(WindowControlArea::Close) {
+            return Some(HTTOP);
+        }
+    }
+    if let Some(area) = control {
+        return Some(match area {
+            WindowControlArea::Drag => HTCAPTION,
+            WindowControlArea::Close => HTCLOSE,
+            WindowControlArea::Max => HTMAXBUTTON,
+            WindowControlArea::Min => HTMINBUTTON,
+        });
+    }
+    if !hide_title_bar {
+        return None;
+    }
+    match resize_edge {
+        Some((HTNOWHERE, _)) => Some(HTNOWHERE),
+        _ => Some(HTCLIENT),
+    }
+}
+
+/// Whether gpui swallows a non-client mouse down. Over a caption only an explicit
+/// `stop_propagation` counts: focus handlers call `prevent_default` on every click, and
+/// treating that as handled keeps `DefWindowProc` from ever starting the window drag or
+/// the double-click maximize.
+pub(crate) fn nc_down_consumed(hit: u32, propagate: bool, default_prevented: bool) -> bool {
+    if hit == HTCAPTION {
+        !propagate
+    } else {
+        !propagate || default_prevented
+    }
+}
+
 impl WindowsWindowInner {
     pub(crate) fn handle_msg(
         self: &Rc<Self>,
@@ -214,6 +270,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+        self.in_size_move.set(true);
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -232,6 +289,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
+        self.in_size_move.set(false);
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
@@ -250,6 +308,13 @@ impl WindowsWindowInner {
     }
 
     fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
+        // The modal move/size loop drops thread messages, and its timer only fires every
+        // ~15.6 ms. Draining here keeps foreground tasks on the vsync cadence while dragging.
+        if self.in_size_move.get() {
+            for runnable in self.main_receiver.drain() {
+                runnable.run();
+            }
+        }
         self.draw_window(handle, false)
     }
 
@@ -864,62 +929,32 @@ impl WindowsWindowInner {
             return None;
         }
 
+        let resize_edge = if self.hide_title_bar && !self.state.borrow().is_maximized() {
+            let hit = unsafe { DefWindowProcW(handle, msg, wparam, lparam) }.0 as u32;
+            let dpi = unsafe { GetDpiForWindow(handle) };
+            let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
+            let mut cursor_point = POINT {
+                x: lparam.signed_loword().into(),
+                y: lparam.signed_hiword().into(),
+            };
+            unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+            Some((hit, cursor_point.y >= 0 && cursor_point.y <= frame_y))
+        } else {
+            None
+        };
+
         let mut lock = self.state.borrow_mut();
-        if let Some(mut callback) = lock.callbacks.hit_test_window_control.take() {
+        let control = if let Some(mut callback) = lock.callbacks.hit_test_window_control.take() {
             drop(lock);
             let area = callback();
             self.state.borrow_mut().callbacks.hit_test_window_control = Some(callback);
-            if let Some(area) = area {
-                return match area {
-                    WindowControlArea::Drag => Some(HTCAPTION as _),
-                    WindowControlArea::Close => Some(HTCLOSE as _),
-                    WindowControlArea::Max => Some(HTMAXBUTTON as _),
-                    WindowControlArea::Min => Some(HTMINBUTTON as _),
-                };
-            }
+            area
         } else {
             drop(lock);
-        }
-
-        if !self.hide_title_bar {
-            // If the OS draws the title bar, we don't need to handle hit test messages.
-            return None;
-        }
-
-        // default handler for resize areas
-        let hit = unsafe { DefWindowProcW(handle, msg, wparam, lparam) };
-        if matches!(
-            hit.0 as u32,
-            HTNOWHERE
-                | HTRIGHT
-                | HTLEFT
-                | HTTOPLEFT
-                | HTTOP
-                | HTTOPRIGHT
-                | HTBOTTOMRIGHT
-                | HTBOTTOM
-                | HTBOTTOMLEFT
-        ) {
-            return Some(hit.0);
-        }
-
-        if self.state.borrow().is_fullscreen() {
-            return Some(HTCLIENT as _);
-        }
-
-        let dpi = unsafe { GetDpiForWindow(handle) };
-        let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
-
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
+            None
         };
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-        if !self.state.borrow().is_maximized() && cursor_point.y >= 0 && cursor_point.y <= frame_y {
-            return Some(HTTOP as _);
-        }
 
-        Some(HTCLIENT as _)
+        resolve_hit_test(self.hide_title_bar, resize_edge, control).map(|hit| hit as isize)
     }
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
@@ -973,10 +1008,9 @@ impl WindowsWindowInner {
                 first_mouse: false,
             });
             let result = func(input);
-            let handled = !result.propagate || result.default_prevented;
             self.state.borrow_mut().callbacks.input = Some(func);
 
-            if handled {
+            if nc_down_consumed(wparam.0 as u32, result.propagate, result.default_prevented) {
                 return Some(0);
             }
         } else {
@@ -1559,5 +1593,57 @@ fn notify_frame_changed(handle: HWND) {
                 | SWP_NOZORDER,
         )
         .log_err();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{nc_down_consumed, resolve_hit_test};
+    use crate::WindowControlArea;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    #[test]
+    fn drag_area_maps_to_caption() {
+        let hit = resolve_hit_test(true, Some((HTCLIENT, false)), Some(WindowControlArea::Drag));
+        assert_eq!(hit, Some(HTCAPTION));
+        assert_eq!(
+            resolve_hit_test(true, None, Some(WindowControlArea::Drag)),
+            Some(HTCAPTION)
+        );
+    }
+
+    #[test]
+    fn resize_edges_win_over_drag_areas() {
+        for edge in [HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTBOTTOM] {
+            let hit = resolve_hit_test(true, Some((edge, false)), Some(WindowControlArea::Drag));
+            assert_eq!(hit, Some(edge));
+        }
+        let top_band =
+            resolve_hit_test(true, Some((HTCLIENT, true)), Some(WindowControlArea::Drag));
+        assert_eq!(top_band, Some(HTTOP));
+        // The close button keeps its corner so a flick to the top right still closes.
+        let close = resolve_hit_test(true, Some((HTCLIENT, true)), Some(WindowControlArea::Close));
+        assert_eq!(close, Some(HTCLOSE));
+    }
+
+    #[test]
+    fn plain_client_and_system_title_bar() {
+        assert_eq!(
+            resolve_hit_test(true, Some((HTCLIENT, false)), None),
+            Some(HTCLIENT)
+        );
+        assert_eq!(resolve_hit_test(false, None, None), None);
+        assert_eq!(
+            resolve_hit_test(true, None, Some(WindowControlArea::Max)),
+            Some(HTMAXBUTTON)
+        );
+    }
+
+    #[test]
+    fn focus_prevent_default_does_not_block_caption_drag() {
+        assert!(!nc_down_consumed(HTCAPTION, true, true));
+        assert!(nc_down_consumed(HTCAPTION, false, false));
+        assert!(nc_down_consumed(HTCLOSE, true, true));
+        assert!(!nc_down_consumed(HTCLOSE, true, false));
     }
 }

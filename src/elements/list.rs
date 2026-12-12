@@ -15,7 +15,12 @@ use crate::{
 };
 use collections::VecDeque;
 use refineable::Refineable as _;
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use sum_tree::{Bias, Dimensions, SumTree};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
@@ -71,6 +76,29 @@ struct StateInner {
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
+    smooth_wheel: Option<SmoothWheel>,
+}
+
+/// Wheel notches are eased toward their target over a few frames at the display's own
+/// refresh rate. Touchpad pixel deltas are already continuous and pass straight through.
+#[derive(Clone, Copy, Debug, Default)]
+struct SmoothWheel {
+    pending: Pixels,
+    last_tick: Option<Instant>,
+}
+
+/// Decay rate of the remaining wheel distance, per second.
+const SMOOTH_WHEEL_LAMBDA: f32 = 18.;
+
+/// Distance to move this frame out of `pending`, independent of the frame interval.
+fn smooth_wheel_step(pending: Pixels, dt: Duration) -> Pixels {
+    let dt = dt.as_secs_f32().min(0.05);
+    let step = pending * (1. - (-SMOOTH_WHEEL_LAMBDA * dt).exp());
+    if (pending - step).abs() < px(0.5) {
+        pending
+    } else {
+        step
+    }
 }
 
 /// Whether the list is scrolling from top to bottom or bottom to top.
@@ -225,6 +253,7 @@ impl ListState {
             reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
+            smooth_wheel: None,
         })));
         this.splice(0..0, item_count);
         this
@@ -235,6 +264,12 @@ impl ListState {
     /// This is useful for ensuring that the scrollbar size is correct instead of based on only rendered elements.
     pub fn measure_all(self) -> Self {
         self.0.borrow_mut().measuring_behavior = ListMeasuringBehavior::Measure(false);
+        self
+    }
+
+    /// Ease mouse-wheel notches over several frames instead of jumping a full notch.
+    pub fn smooth_wheel(self) -> Self {
+        self.0.borrow_mut().smooth_wheel = Some(SmoothWheel::default());
         self
     }
 
@@ -499,26 +534,8 @@ impl StateInner {
             return;
         }
 
-        let padding = self.last_padding.unwrap_or_default();
-        let scroll_max =
-            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta.y)
-            .max(px(0.))
-            .min(scroll_max);
-
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
-            self.logical_scroll_top = None;
-        } else {
-            let (start, ..) =
-                self.items
-                    .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
-            let item_ix = start.count;
-            let offset_in_item = new_scroll_top - start.height;
-            self.logical_scroll_top = Some(ListOffset {
-                item_ix,
-                offset_in_item,
-            });
-        }
+        let current = self.scroll_top(scroll_top);
+        self.move_scroll_top(current, height, delta.y);
 
         if self.scroll_handler.is_some() {
             let visible_range = self.visible_range(height, scroll_top);
@@ -534,6 +551,50 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+    }
+
+    /// Moves the scroll top by `delta_y` from `current`, clamped. Returns whether it moved.
+    fn move_scroll_top(&mut self, current: Pixels, height: Pixels, delta_y: Pixels) -> bool {
+        let padding = self.last_padding.unwrap_or_default();
+        let scroll_max =
+            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let new_scroll_top = (current - delta_y).max(px(0.)).min(scroll_max);
+
+        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+            self.logical_scroll_top = None;
+        } else {
+            let (start, ..) =
+                self.items
+                    .find::<ListItemSummary, _>((), &Height(new_scroll_top), Bias::Right);
+            let item_ix = start.count;
+            let offset_in_item = new_scroll_top - start.height;
+            self.logical_scroll_top = Some(ListOffset {
+                item_ix,
+                offset_in_item,
+            });
+        }
+        new_scroll_top != current
+    }
+
+    /// Advances a pending smooth wheel scroll by one frame. Returns whether more frames are needed.
+    fn tick_smooth_wheel(&mut self, height: Pixels) -> bool {
+        let Some(mut smooth) = self.smooth_wheel else {
+            return false;
+        };
+        if smooth.pending == px(0.) {
+            return false;
+        }
+        let now = Instant::now();
+        let dt = smooth
+            .last_tick
+            .map_or(Duration::from_micros(8_333), |t| now - t);
+        let step = smooth_wheel_step(smooth.pending, dt);
+        let current = self.scroll_top(&self.logical_scroll_top());
+        let moved = self.move_scroll_top(current, height, step);
+        smooth.pending = if moved { smooth.pending - step } else { px(0.) };
+        smooth.last_tick = (smooth.pending != px(0.)).then_some(now);
+        self.smooth_wheel = Some(smooth);
+        smooth.pending != px(0.)
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1016,6 +1077,9 @@ impl Element for List {
     ) -> ListPrepaintState {
         let state = &mut *self.state.0.borrow_mut();
         state.reset = false;
+        if state.tick_smooth_wheel(bounds.size.height) {
+            window.request_animation_frame();
+        }
 
         let mut style = Style::default();
         style.refine(&self.style);
@@ -1080,6 +1144,21 @@ impl Element for List {
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                if let ScrollDelta::Lines(lines) = event.delta {
+                    let mut state = list_state.0.borrow_mut();
+                    if let Some(smooth) = state.smooth_wheel.as_mut() {
+                        let delta = px(20.) * lines.y;
+                        // Reversing direction drops what was left of the previous flick.
+                        if (smooth.pending > px(0.)) != (delta > px(0.)) {
+                            smooth.pending = px(0.);
+                        }
+                        smooth.pending += delta;
+                        smooth.last_tick = None;
+                        drop(state);
+                        cx.notify(current_view);
+                        return;
+                    }
+                }
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(
@@ -1283,5 +1362,38 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+}
+
+#[cfg(test)]
+mod smooth_wheel_tests {
+    use super::*;
+
+    fn remaining_after(hz: f32, total: Duration) -> f32 {
+        let frame = Duration::from_secs_f32(1. / hz);
+        let mut pending = px(300.);
+        let mut t = Duration::ZERO;
+        while t < total {
+            pending -= smooth_wheel_step(pending, frame);
+            t += frame;
+        }
+        f32::from(pending)
+    }
+
+    #[test]
+    fn smooth_wheel_is_refresh_rate_independent() {
+        let at_60 = remaining_after(60., Duration::from_millis(100));
+        let at_180 = remaining_after(180., Duration::from_millis(100));
+        assert!((at_60 - at_180).abs() < 2., "{at_60} vs {at_180}");
+        assert!(at_60 > 10. && at_60 < 100.);
+    }
+
+    #[test]
+    fn smooth_wheel_settles_exactly() {
+        assert_eq!(remaining_after(180., Duration::from_millis(600)), 0.);
+        assert_eq!(
+            smooth_wheel_step(px(0.3), Duration::from_millis(5)),
+            px(0.3)
+        );
     }
 }
