@@ -1,6 +1,6 @@
 # gpui-hrn
 
-A fork of [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 0.2.2, the GPU-accelerated UI framework from Zed Industries, with patches for Windows 11. It is the UI layer of [hrn-desk](https://github.com/hrn-rs). The crate keeps the name `gpui`, so code written against upstream GPUI 0.2.2 builds unchanged.
+A fork of [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 0.2.2, the GPU-accelerated UI framework from Zed Industries, with patches for Windows 11. It is the UI layer of [hrn-desk](https://github.com/hrn-rs/hrn-desk). The crate keeps the name `gpui`, so code written against upstream GPUI 0.2.2 builds unchanged.
 
 Upstream base: `crates/gpui` at zed-industries/zed commit `69e2130295c2649963eb639fc70b4f2ee8ea1624` (the published `gpui` 0.2.2 crate). macOS and Linux code is upstream apart from small API plumbing; the patches target the Windows DirectX backend.
 
@@ -14,6 +14,7 @@ Upstream base: `crates/gpui` at zed-industries/zed commit `69e2130295c2649963eb6
 - **Smooth wheel scroll.** `ListState::smooth_wheel` eases wheel notches at the display refresh rate (touchpad deltas pass through), and a bottom-pinned list scrolls up from the end again.
 - **Inactive windows.** `WindowOptions { focus: false, .. }` opens the window with `SW_SHOWNOACTIVATE` instead of taking the foreground.
 - **Frame dump.** With `GPUI_FRAME_DUMP=<dir>`, creating `<dir>/request` writes the next drawn frame to `<dir>/frame.bmp`, read back from the swap chain, which works while the session is locked or disconnected.
+- **Chords on non-Latin layouts.** For ctrl, alt and win chords on Windows, a key the active layout maps outside ASCII resolves to the US key at the same virtual-key position, so ``ctrl-` `` and `ctrl-,` match on Russian and similar layouts (which report `ё` and `б` there). Plain keys and Latin layouts are unchanged; typed text still comes from `WM_CHAR`.
 - **Text truncation.** Truncated nowrap text is re-measured when its width changes, and each measurement truncates a fresh copy of the runs (fixes a "not a char boundary" panic on Cyrillic text).
 
 Every modified upstream file starts with a `Modified for gpui-hrn (see NOTICE).` line.
@@ -24,7 +25,7 @@ Depend on it as a git dependency pinned to a tag or revision:
 
 ```toml
 [dependencies]
-gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.1" }
+gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.2" }
 # or: rev = "<commit sha>"
 ```
 
@@ -32,7 +33,7 @@ To patch a dependency tree that already uses `gpui` 0.2.2 from crates.io:
 
 ```toml
 [patch.crates-io]
-gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.1" }
+gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.2" }
 ```
 
 Building on Windows needs `fxc.exe` from the Windows 10/11 SDK. It is looked up via `GPUI_FXC_PATH`, then `PATH`, then Windows Kits 10.0.26100.0.

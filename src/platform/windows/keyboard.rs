@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use anyhow::Result;
 use collections::HashMap;
 use windows::Win32::UI::{

@@ -16,6 +16,8 @@ Modifications by the gpui-hrn contributors:
 - focus: false windows open with SW_SHOWNOACTIVATE.
 - GPUI_FRAME_DUMP back buffer readback.
 - Text truncation re-measure and run-copy fixes.
+- Windows ctrl/alt/win chords resolve to the US key on non-Latin keyboard
+  layouts.
 - Crate metadata, README and examples (backdrop_blur, system_backdrop,
   obsidian_glass_spike).
 Modified files carry a "Modified for gpui-hrn" header line.
