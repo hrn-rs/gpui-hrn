@@ -776,6 +776,19 @@ impl PlatformWindow for WindowsWindow {
         self.0.state.borrow_mut().backdrop_remote = remote;
     }
 
+    fn backdrop_blurs(&self) -> bool {
+        let state = self.0.state.borrow();
+        backdrop_blurs(
+            choose_backdrop(
+                state.background_appearance,
+                windows_build_number(),
+                state.backdrop_remote,
+            ),
+            state.background_appearance,
+            state.backdrop_remote,
+        )
+    }
+
     fn minimize(&self) {
         unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
     }
@@ -1359,6 +1372,26 @@ pub(crate) fn choose_backdrop(
     }
 }
 
+/// Remote sessions render system backdrops and the legacy acrylic accent as a flat fill or
+/// black, and plain glass does not blur at all.
+pub(crate) fn backdrop_blurs(
+    backdrop: Backdrop,
+    appearance: WindowBackgroundAppearance,
+    remote: bool,
+) -> bool {
+    match backdrop {
+        Backdrop::System(_) => true,
+        Backdrop::Glass => false,
+        Backdrop::Legacy => {
+            !remote
+                && !matches!(
+                    appearance,
+                    WindowBackgroundAppearance::Opaque | WindowBackgroundAppearance::Transparent
+                )
+        }
+    }
+}
+
 pub(crate) fn is_remote_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
@@ -1541,6 +1574,34 @@ mod tests {
             choose_backdrop(WindowBackgroundAppearance::Opaque, win11, true),
             Backdrop::Legacy
         );
+    }
+
+    #[test]
+    fn remote_sessions_report_no_blur() {
+        use super::backdrop_blurs;
+        let acrylic = WindowBackgroundAppearance::AcrylicBackdrop;
+        let win11 = SYSTEM_BACKDROP_MIN_BUILD;
+        let console = choose_backdrop(acrylic, win11, false);
+        let remote = choose_backdrop(acrylic, win11, true);
+        assert!(backdrop_blurs(console, acrylic, false));
+        assert!(!backdrop_blurs(remote, acrylic, true));
+        let win10 = choose_backdrop(WindowBackgroundAppearance::Blurred, 19045, false);
+        assert!(backdrop_blurs(
+            win10,
+            WindowBackgroundAppearance::Blurred,
+            false
+        ));
+        assert!(!backdrop_blurs(
+            win10,
+            WindowBackgroundAppearance::Blurred,
+            true
+        ));
+        let opaque = WindowBackgroundAppearance::Opaque;
+        assert!(!backdrop_blurs(
+            choose_backdrop(opaque, win11, false),
+            opaque,
+            false
+        ));
     }
 
     #[test]

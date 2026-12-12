@@ -1797,6 +1797,12 @@ impl Window {
             .set_background_appearance(background_appearance);
     }
 
+    /// Whether the system currently blurs what shows through a translucent window background.
+    /// Remote desktop sessions drop the blur, so an app should paint itself opaque there.
+    pub fn backdrop_blurs(&self) -> bool {
+        self.platform_window.backdrop_blurs()
+    }
+
     /// Mark the window as dirty at the platform level.
     pub fn set_window_edited(&mut self, edited: bool) {
         self.platform_window.set_edited(edited);
