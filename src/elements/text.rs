@@ -335,7 +335,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -380,6 +380,8 @@ impl TextLayout {
                 }
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+                // Truncation shortens the runs; each measurement starts from the full set.
+                let mut runs = runs.clone();
                 let text = if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
                         text.clone(),
@@ -938,6 +940,55 @@ mod truncate_tests {
                 .child(div().w(px(20.)).flex_shrink_0())
                 .child(div().flex_1().min_w(px(0.)).truncate().child(text))
         }
+    }
+
+    struct Resized(Rc<RefCell<Option<TextLayout>>>, Rc<RefCell<f32>>);
+
+    impl Render for Resized {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = "\u{0441}\u{043a}\u{0440}\u{043e}\u{043b}\u{043b} \u{0432} hrn-desk \u{0435}\u{0449}\u{0451} \u{0432} \u{0440}\u{0430}\u{0431}\u{043e}\u{0442}\u{0435} \u{0432}\u{043e} \u{0432}\u{043a}\u{043b}\u{0430}\u{0434}\u{043a}\u{0435}";
+            let style = window.text_style();
+            let split = text.char_indices().nth(9).unwrap().0;
+            let runs = vec![style.to_run(split), style.to_run(text.len() - split)];
+            let styled = StyledText::new(text).with_runs(runs);
+            *self.0.borrow_mut() = Some(styled.layout().clone());
+            div()
+                .w(px(*self.1.borrow()))
+                .flex()
+                .child(div().flex_1().min_w(px(0.)).truncate().child(styled))
+        }
+    }
+
+    #[gpui::test]
+    fn truncated_multibyte_text_survives_a_width_change(cx: &mut TestAppContext) {
+        let layout = Rc::new(RefCell::new(None));
+        let width = Rc::new(RefCell::new(160.));
+        let (view, cx) = cx.add_window_view(|_, _| Resized(layout.clone(), width.clone()));
+        cx.run_until_parked();
+        let first = layout.borrow().as_ref().unwrap().text();
+        let runs_cover_text = |layout: &TextLayout| {
+            let inner = layout.0.borrow();
+            inner.as_ref().unwrap().lines.iter().all(|line| {
+                let runs: usize = line.decoration_runs.iter().map(|r| r.len as usize).sum();
+                runs == line.text.len()
+            })
+        };
+        assert!(runs_cover_text(layout.borrow().as_ref().unwrap()));
+        for w in [110., 70., 140., 95.] {
+            *width.borrow_mut() = w;
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            let layout = layout.borrow();
+            let layout = layout.as_ref().unwrap();
+            assert!(
+                runs_cover_text(layout),
+                "runs out of step with {:?} at {w}px",
+                layout.text()
+            );
+        }
+        let last = layout.borrow().as_ref().unwrap().text();
+        assert!(first.ends_with('\u{2026}') && last.ends_with('\u{2026}'));
+        assert!(last.len() < first.len(), "{first:?} vs {last:?}");
     }
 
     #[gpui::test]
