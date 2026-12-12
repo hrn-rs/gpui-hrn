@@ -54,6 +54,8 @@ pub struct WindowsWindowState {
     pub click_state: ClickState,
     pub current_cursor: Option<HCURSOR>,
     pub nc_button_pressed: Option<u32>,
+    pub background_appearance: WindowBackgroundAppearance,
+    pub backdrop_remote: bool,
 
     pub display: WindowsDisplay,
     fullscreen: Option<StyleAndBounds>,
@@ -141,6 +143,8 @@ impl WindowsWindowState {
             click_state,
             current_cursor,
             nc_button_pressed,
+            background_appearance: WindowBackgroundAppearance::Opaque,
+            backdrop_remote: false,
             display,
             fullscreen,
             initial_placement,
@@ -759,43 +763,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        let hwnd = self.0.hwnd;
-
-        let backdrop = match background_appearance {
-            WindowBackgroundAppearance::MicaBackdrop => Some(DWMSBT_MAINWINDOW),
-            WindowBackgroundAppearance::MicaAltBackdrop => Some(DWMSBT_TABBEDWINDOW),
-            WindowBackgroundAppearance::AcrylicBackdrop => Some(DWMSBT_TRANSIENTWINDOW),
-            _ => None,
-        };
-        if let Some(kind) = backdrop
-            && windows_build_number() >= SYSTEM_BACKDROP_MIN_BUILD
-        {
-            let dark = matches!(
-                self.0.state.borrow().appearance,
+        let dark = {
+            let mut state = self.0.state.borrow_mut();
+            state.background_appearance = background_appearance;
+            matches!(
+                state.appearance,
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
-            );
-            // An accent policy left over from `Blurred` draws on top of the DWM backdrop.
-            set_window_composition_attribute(hwnd, None, 0);
-            set_system_backdrop(hwnd, kind, dark);
-            return;
-        }
-        clear_system_backdrop(hwnd);
-
-        match background_appearance.to_legacy() {
-            WindowBackgroundAppearance::Opaque => {
-                // ACCENT_DISABLED
-                set_window_composition_attribute(hwnd, None, 0);
-            }
-            WindowBackgroundAppearance::Transparent => {
-                // Use ACCENT_ENABLE_TRANSPARENTGRADIENT for transparent background
-                set_window_composition_attribute(hwnd, None, 2);
-            }
-            _ => {
-                // Enable acrylic blur
-                // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
-            }
-        }
+            )
+        };
+        let remote = apply_background_appearance(self.0.hwnd, background_appearance, dark);
+        self.0.state.borrow_mut().backdrop_remote = remote;
     }
 
     fn minimize(&self) {
@@ -1339,6 +1316,79 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backdrop {
+    /// A DWM system backdrop (Mica, Mica Alt, Acrylic) behind the whole client area.
+    System(DWM_SYSTEMBACKDROP_TYPE),
+    /// The whole client area as glass with no backdrop material, so transparent pixels of
+    /// the swap chain show the desktop as is.
+    Glass,
+    /// Pre-22H2 accent policies.
+    Legacy,
+}
+
+/// Remote sessions replace every DWM backdrop material, and the legacy accent blur, with an
+/// opaque fallback fill; only plain per-pixel alpha still reaches the desktop there.
+pub(crate) fn choose_backdrop(
+    appearance: WindowBackgroundAppearance,
+    build: u32,
+    remote: bool,
+) -> Backdrop {
+    let kind = match appearance {
+        WindowBackgroundAppearance::MicaBackdrop => DWMSBT_MAINWINDOW,
+        WindowBackgroundAppearance::MicaAltBackdrop => DWMSBT_TABBEDWINDOW,
+        WindowBackgroundAppearance::AcrylicBackdrop => DWMSBT_TRANSIENTWINDOW,
+        _ => return Backdrop::Legacy,
+    };
+    if build < SYSTEM_BACKDROP_MIN_BUILD {
+        Backdrop::Legacy
+    } else if remote {
+        Backdrop::Glass
+    } else {
+        Backdrop::System(kind)
+    }
+}
+
+pub(crate) fn is_remote_session() -> bool {
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// Applies `appearance` to `hwnd` and returns whether it was chosen for a remote session.
+pub(crate) fn apply_background_appearance(
+    hwnd: HWND,
+    appearance: WindowBackgroundAppearance,
+    dark: bool,
+) -> bool {
+    let remote = is_remote_session();
+    match choose_backdrop(appearance, windows_build_number(), remote) {
+        Backdrop::System(kind) => {
+            // An accent policy left over from `Blurred` draws on top of the DWM backdrop.
+            set_window_composition_attribute(hwnd, None, 0);
+            set_system_backdrop(hwnd, kind, dark);
+        }
+        Backdrop::Glass => {
+            set_window_composition_attribute(hwnd, None, 0);
+            set_system_backdrop(hwnd, DWMSBT_NONE, dark);
+        }
+        Backdrop::Legacy => {
+            clear_system_backdrop(hwnd);
+            match appearance.to_legacy() {
+                // ACCENT_DISABLED
+                WindowBackgroundAppearance::Opaque => {
+                    set_window_composition_attribute(hwnd, None, 0)
+                }
+                // ACCENT_ENABLE_TRANSPARENTGRADIENT
+                WindowBackgroundAppearance::Transparent => {
+                    set_window_composition_attribute(hwnd, None, 2)
+                }
+                // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                _ => set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4),
+            }
+        }
+    }
+    remote
+}
+
 /// First build with `DWMWA_SYSTEMBACKDROP_TYPE` (Windows 11 22H2).
 const SYSTEM_BACKDROP_MIN_BUILD: u32 = 22621;
 
@@ -1442,9 +1492,30 @@ fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use crate::{DevicePixels, MouseButton, point};
+    use super::{Backdrop, ClickState, SYSTEM_BACKDROP_MIN_BUILD, choose_backdrop};
+    use crate::{DevicePixels, MouseButton, WindowBackgroundAppearance, point};
     use std::time::Duration;
+    use windows::Win32::Graphics::Dwm::*;
+
+    #[test]
+    fn remote_sessions_get_plain_glass_instead_of_a_backdrop_material() {
+        let win11 = SYSTEM_BACKDROP_MIN_BUILD;
+        let acrylic = WindowBackgroundAppearance::AcrylicBackdrop;
+        assert_eq!(
+            choose_backdrop(acrylic, win11, false),
+            Backdrop::System(DWMSBT_TRANSIENTWINDOW)
+        );
+        assert_eq!(choose_backdrop(acrylic, win11, true), Backdrop::Glass);
+        assert_eq!(
+            choose_backdrop(WindowBackgroundAppearance::MicaBackdrop, win11, true),
+            Backdrop::Glass
+        );
+        assert_eq!(choose_backdrop(acrylic, 19045, false), Backdrop::Legacy);
+        assert_eq!(
+            choose_backdrop(WindowBackgroundAppearance::Opaque, win11, true),
+            Backdrop::Legacy
+        );
+    }
 
     #[test]
     fn test_double_click_interval() {

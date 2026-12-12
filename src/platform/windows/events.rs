@@ -813,6 +813,25 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        // Connecting over RDP or back at the console only shows up as a later activation.
+        if activated {
+            let (appearance, was_remote, dark) = {
+                let state = self.state.borrow();
+                (
+                    state.background_appearance,
+                    state.backdrop_remote,
+                    matches!(
+                        state.appearance,
+                        WindowAppearance::Dark | WindowAppearance::VibrantDark
+                    ),
+                )
+            };
+            if is_remote_session() != was_remote {
+                let remote =
+                    apply_background_appearance(self.platform_window_handle, appearance, dark);
+                self.state.borrow_mut().backdrop_remote = remote;
+            }
+        }
         let this = self.clone();
         self.executor
             .spawn(async move {
