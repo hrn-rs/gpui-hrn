@@ -316,6 +316,7 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -373,6 +374,7 @@ impl TextLayout {
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && text_layout.size.is_some()
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && truncate_width == text_layout.truncate_width
                 {
                     return text_layout.size.unwrap();
                 }
@@ -406,6 +408,7 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        truncate_width,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +427,7 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    truncate_width,
                     size: Some(size),
                     bounds: None,
                 });
@@ -910,5 +914,39 @@ impl IntoElement for InteractiveText {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use crate::{
+        self as gpui, Context, IntoElement, ParentElement, Render, Styled, StyledText,
+        TestAppContext, TextLayout, Window, div, px,
+    };
+
+    struct Row(Rc<RefCell<Option<TextLayout>>>);
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = StyledText::new("a command line that is far wider than its row");
+            *self.0.borrow_mut() = Some(text.layout().clone());
+            div()
+                .w(px(120.))
+                .flex()
+                .child(div().w(px(20.)).flex_shrink_0())
+                .child(div().flex_1().min_w(px(0.)).truncate().child(text))
+        }
+    }
+
+    #[gpui::test]
+    fn truncate_in_a_flex_row_ends_in_an_ellipsis(cx: &mut TestAppContext) {
+        let layout = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| Row(layout.clone()));
+        cx.run_until_parked();
+        let text = layout.borrow().as_ref().unwrap().text();
+        assert!(text.ends_with('\u{2026}'), "not truncated: {text:?}");
+        assert!(text.len() < 30, "{text:?}");
     }
 }
