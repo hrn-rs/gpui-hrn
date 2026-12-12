@@ -28,6 +28,17 @@ use crate::{
 };
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+
+/// `GPUI_FRAME_DUMP=<dir>`: while `<dir>/request` exists, the next drawn frame is written
+/// to `<dir>/frame.bmp`. Window capture APIs cannot see a composition swap chain in a
+/// locked or disconnected session, so headless end-to-end checks read the pixels here.
+fn frame_dump_request() -> Option<std::path::PathBuf> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let dir = DIR
+        .get_or_init(|| std::env::var_os("GPUI_FRAME_DUMP").map(Into::into))
+        .as_ref()?;
+    dir.join("request").is_file().then(|| dir.clone())
+}
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
 const PATH_MULTISAMPLE_COUNT: u32 = 4;
@@ -310,6 +321,51 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    /// Writes the finished back buffer as a top-down 32-bit BMP and clears the request.
+    fn dump_frame(&self, dir: &std::path::Path) -> Result<()> {
+        let context = &self.devices.device_context;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.resources.render_target.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.MiscFlags = 0;
+        let mut staging = None;
+        unsafe {
+            self.devices
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))?
+        };
+        let staging = staging.context("staging texture")?;
+        let (width, height) = (desc.Width as usize, desc.Height as usize);
+        let mut bmp = Vec::with_capacity(54 + width * height * 4);
+        let file_len = (54 + width * height * 4) as u32;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_len.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(width as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(height as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        unsafe {
+            context.CopyResource(&staging, &*self.resources.render_target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            for row in 0..height {
+                let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                bmp.extend_from_slice(std::slice::from_raw_parts(src, width * 4));
+            }
+            context.Unmap(&staging, 0);
+        }
+        std::fs::write(dir.join("frame.bmp.tmp"), &bmp)?;
+        std::fs::rename(dir.join("frame.bmp.tmp"), dir.join("frame.bmp"))?;
+        std::fs::remove_file(dir.join("request"))?;
+        Ok(())
+    }
+
     #[inline]
     fn present(&mut self) -> Result<()> {
         let result = unsafe { self.resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
@@ -436,6 +492,9 @@ impl DirectXRenderer {
         }
         if let Some(timer) = self.gpu_timer.as_mut() {
             timer.end_frame(&self.devices.device_context);
+        }
+        if let Some(dir) = frame_dump_request() {
+            self.dump_frame(&dir).log_err();
         }
         self.present()
     }
