@@ -3248,3 +3248,52 @@ impl ScrollHandle {
         self.0.borrow().child_bounds.len()
     }
 }
+
+#[cfg(test)]
+mod wheel_tests {
+    use crate::{
+        self as gpui, Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollDelta,
+        ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement, Styled, TestAppContext, Window,
+        div, point, px,
+    };
+
+    struct Rail(ScrollHandle);
+
+    impl Render for Rail {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().flex_col().child(
+                div()
+                    .id("rail")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .flex()
+                    .flex_col()
+                    .children((0..50).map(|_| div().h(px(20.)).flex_shrink_0())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn wheel_lines_move_an_overflow_y_scroll_div(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let (_, cx) = cx.add_window_view(|_, _| Rail(handle.clone()));
+        cx.simulate_resize(gpui::size(px(200.), px(100.)));
+        cx.run_until_parked();
+        assert_eq!(handle.max_offset().height, px(900.));
+
+        let wheel = |lines: f32| ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        };
+        let line = cx.update(|window, _| window.line_height());
+        cx.simulate_event(wheel(-3.));
+        cx.run_until_parked();
+        assert_eq!(handle.offset().y, -line * 3.);
+        cx.simulate_event(wheel(1.));
+        cx.run_until_parked();
+        assert_eq!(handle.offset().y, -line * 2.);
+    }
+}

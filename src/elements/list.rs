@@ -553,12 +553,17 @@ impl StateInner {
         cx.notify(current_view);
     }
 
-    /// Moves the scroll top by `delta_y` from `current`, clamped. Returns whether it moved.
+    /// Moves the scroll top by `delta_y` from `current`, clamped. Returns false when an edge
+    /// stopped the move short.
     fn move_scroll_top(&mut self, current: Pixels, height: Pixels, delta_y: Pixels) -> bool {
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (current - delta_y).max(px(0.)).min(scroll_max);
+        // A bottom-pinned list reports its logical top as the end of the content, a whole
+        // viewport below where it is drawn.
+        let current = current.min(scroll_max);
+        let target = current - delta_y;
+        let new_scroll_top = target.max(px(0.)).min(scroll_max);
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.logical_scroll_top = None;
@@ -573,7 +578,7 @@ impl StateInner {
                 offset_in_item,
             });
         }
-        new_scroll_top != current
+        new_scroll_top == target
     }
 
     /// Advances a pending smooth wheel scroll by one frame. Returns whether more frames are needed.
@@ -590,8 +595,12 @@ impl StateInner {
             .map_or(Duration::from_micros(8_333), |t| now - t);
         let step = smooth_wheel_step(smooth.pending, dt);
         let current = self.scroll_top(&self.logical_scroll_top());
-        let moved = self.move_scroll_top(current, height, step);
-        smooth.pending = if moved { smooth.pending - step } else { px(0.) };
+        let unclamped = self.move_scroll_top(current, height, step);
+        smooth.pending = if unclamped {
+            smooth.pending - step
+        } else {
+            px(0.)
+        };
         smooth.last_tick = (smooth.pending != px(0.)).then_some(now);
         self.smooth_wheel = Some(smooth);
         smooth.pending != px(0.)
@@ -1395,5 +1404,94 @@ mod smooth_wheel_tests {
             smooth_wheel_step(px(0.3), Duration::from_millis(5)),
             px(0.3)
         );
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use std::time::Duration;
+
+    use crate::{
+        self as gpui, Context, Element, IntoElement, ListAlignment, ListState, Render, ScrollDelta,
+        ScrollWheelEvent, Styled, TestAppContext, VisualTestContext, Window, div, list, point, px,
+    };
+
+    struct Feed(ListState);
+
+    impl Render for Feed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            list(self.0.clone(), |_, _, _| {
+                div().h(px(20.)).w_full().into_any()
+            })
+            .size_full()
+        }
+    }
+
+    /// Runs what the platform's frame request would: next-frame callbacks, then a draw.
+    fn frame(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let callbacks = window.next_frame_callbacks.take();
+            for callback in callbacks {
+                callback(window, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn feed(cx: &mut TestAppContext, state: ListState) -> &mut VisualTestContext {
+        let (_, cx) = cx.add_window_view(|_, _| Feed(state));
+        cx.simulate_resize(gpui::size(px(200.), px(100.)));
+        cx.run_until_parked();
+        cx
+    }
+
+    fn wheel_up(cx: &mut VisualTestContext, lines: f32) {
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+    }
+
+    /// Distance between the bottom of the viewport and the end of the list. Rows above
+    /// the viewport get measured lazily, so absolute tops shift while this stays put.
+    fn gap_below(state: &ListState) -> f32 {
+        let inner = state.0.borrow();
+        let content = inner.items.summary().height;
+        let max = (content - px(100.)).max(px(0.));
+        let top = inner.scroll_top(&inner.logical_scroll_top()).min(max);
+        f32::from(content - top - px(100.))
+    }
+
+    #[gpui::test]
+    fn wheel_lines_move_a_plain_list(cx: &mut TestAppContext) {
+        let state = ListState::new(50, ListAlignment::Bottom, px(20.));
+        let cx = feed(cx, state.clone());
+        let top = gap_below(&state);
+        assert_eq!(top, 0., "gap below {top}");
+        wheel_up(cx, 1.);
+        let top = gap_below(&state);
+        assert_eq!(top, 20., "gap below {top}");
+    }
+
+    #[gpui::test]
+    fn wheel_lines_ease_a_smooth_list_to_the_full_distance(cx: &mut TestAppContext) {
+        let state = ListState::new(50, ListAlignment::Bottom, px(20.)).smooth_wheel();
+        let cx = feed(cx, state.clone());
+        let top = gap_below(&state);
+        assert_eq!(top, 0., "gap below {top}");
+        wheel_up(cx, 3.);
+        cx.run_until_parked();
+        let first = gap_below(&state);
+        assert!(
+            first > 0.,
+            "the first frame after a notch must move, at {first}"
+        );
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(2));
+            frame(cx);
+        }
+        let top = gap_below(&state);
+        assert_eq!(top, 60., "gap below {top}");
     }
 }
