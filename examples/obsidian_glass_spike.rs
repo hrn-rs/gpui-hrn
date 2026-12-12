@@ -856,7 +856,6 @@ fn main() {
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let config = config.clone();
         let window = cx
             .open_window(
                 WindowOptions {

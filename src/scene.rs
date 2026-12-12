@@ -921,7 +921,7 @@ mod backdrop_tests {
         let mut scene = Scene::default();
         let below = quad(0., 0., 400., 400.);
         let panel = quad(50., 50., 200., 100.);
-        scene.insert_primitive(below.clone());
+        scene.insert_primitive(below);
         scene.insert_primitive(BackdropBlur {
             bounds: panel.bounds,
             content_mask: panel.content_mask.clone(),

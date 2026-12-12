@@ -1,10 +1,21 @@
 gpui-hrn
+https://github.com/hrn-rs/gpui-hrn
+
 Fork of gpui 0.2.2 (https://github.com/zed-industries/zed, crates/gpui,
 commit 69e2130295c2649963eb639fc70b4f2ee8ea1624), Copyright Zed Industries, Inc.
 Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
 
-Modifications for hrn-desk and timbre-client:
-- Windows 11 DWM system backdrops (Mica, Mica Alt, Acrylic).
+Modifications by the gpui-hrn contributors:
+- Windows 11 DWM system backdrops (Mica, Mica Alt, Acrylic), plain glass and
+  Window::backdrop_blurs() for remote desktop sessions.
 - Premultiplied alpha blend fix in the DirectX renderer.
-- BackdropBlur primitive (dual Kawase) in the DirectX renderer.
+- BackdropBlur primitive (dual Kawase) and opt-in GPU timings in the DirectX renderer.
+- Frameless window drag and hit testing (WM_NCHITTEST), foreground tasks in the
+  move/size loop.
+- Smooth wheel scrolling for lists, bottom-pinned list scroll fix.
+- focus: false windows open with SW_SHOWNOACTIVATE.
+- GPUI_FRAME_DUMP back buffer readback.
+- Text truncation re-measure and run-copy fixes.
+- Crate metadata, README and examples (backdrop_blur, system_backdrop,
+  obsidian_glass_spike).
 Modified files carry a "Modified for gpui-hrn" header line.

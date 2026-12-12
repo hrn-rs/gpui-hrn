@@ -1,45 +1,77 @@
-# Welcome to GPUI!
+# gpui-hrn
 
-GPUI is a hybrid immediate and retained mode, GPU accelerated, UI framework
-for Rust, designed to support a wide variety of applications.
+A fork of [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 0.2.2, the GPU-accelerated UI framework from Zed Industries, with patches for Windows 11. It is the UI layer of [hrn-desk](https://github.com/hrn-rs). The crate keeps the name `gpui`, so code written against upstream GPUI 0.2.2 builds unchanged.
 
-## Getting Started
+Upstream base: `crates/gpui` at zed-industries/zed commit `69e2130295c2649963eb639fc70b4f2ee8ea1624` (the published `gpui` 0.2.2 crate). macOS and Linux code is upstream apart from small API plumbing; the patches target the Windows DirectX backend.
 
-GPUI is still in active development as we work on the Zed code editor, and is still pre-1.0. There will often be breaking changes between versions. You'll also need to use the latest version of stable Rust and be on macOS or Linux. Add the following to your `Cargo.toml`:
+## Changes over upstream 0.2.2
+
+- **System backdrops.** `WindowBackgroundAppearance::{MicaBackdrop, MicaAltBackdrop, AcrylicBackdrop}` set `DWMWA_SYSTEMBACKDROP_TYPE` on Windows 11 22621+ and follow the system dark mode. Older builds and other platforms fall back to `Blurred`.
+- **Remote desktop.** DWM swaps every backdrop material for an opaque fill in an RDP session. Backdrop windows switch to plain glass there and back on `WM_ACTIVATE` when the session moves between console and RDP. `Window::backdrop_blurs()` tells the app whether what is behind the window is actually blurred, so it can paint itself opaque when it is not.
+- **Premultiplied alpha.** `DestBlendAlpha` is `INV_SRC_ALPHA` instead of `ONE`, so stacked translucent layers no longer saturate to opaque in the composition swap chain.
+- **Backdrop blur.** A `BackdropBlur` scene primitive (dual Kawase, 1-4 levels by radius) with style API `backdrop_blur`, `backdrop_saturation`, `backdrop_tint`, `backdrop_noise`, `backdrop_highlight`. DirectX only; Metal and Blade skip it. Opt-in GPU timings via `set_gpu_timing_enabled` / `take_gpu_timings`.
+- **Frameless windows.** Caption drag works when focus handlers call `prevent_default`, `WM_NCHITTEST` uses the live cursor and resize edges win over app drag areas, and foreground tasks keep running inside the move/size loop.
+- **Smooth wheel scroll.** `ListState::smooth_wheel` eases wheel notches at the display refresh rate (touchpad deltas pass through), and a bottom-pinned list scrolls up from the end again.
+- **Inactive windows.** `WindowOptions { focus: false, .. }` opens the window with `SW_SHOWNOACTIVATE` instead of taking the foreground.
+- **Frame dump.** With `GPUI_FRAME_DUMP=<dir>`, creating `<dir>/request` writes the next drawn frame to `<dir>/frame.bmp`, read back from the swap chain, which works while the session is locked or disconnected.
+- **Text truncation.** Truncated nowrap text is re-measured when its width changes, and each measurement truncates a fresh copy of the runs (fixes a "not a char boundary" panic on Cyrillic text).
+
+Every modified upstream file starts with a `Modified for gpui-hrn (see NOTICE).` line.
+
+## Usage
+
+Depend on it as a git dependency pinned to a tag or revision:
 
 ```toml
-gpui = { version = "*" }
+[dependencies]
+gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.1" }
+# or: rev = "<commit sha>"
 ```
 
- - [Ownership and data flow](src/_ownership_and_data_flow.rs)
+To patch a dependency tree that already uses `gpui` 0.2.2 from crates.io:
 
-Everything in GPUI starts with an `Application`. You can create one with `Application::new()`, and kick off your application by passing a callback to `Application::run()`. Inside this callback, you can create a new window with `App::open_window()`, and register your first root view. See [gpui.rs](https://www.gpui.rs/) for a complete example.
+```toml
+[patch.crates-io]
+gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.1" }
+```
 
-### Dependencies
+Building on Windows needs `fxc.exe` from the Windows 10/11 SDK. It is looked up via `GPUI_FXC_PATH`, then `PATH`, then Windows Kits 10.0.26100.0.
 
-GPUI has various system dependencies that it needs in order to work.
+## Examples
 
-#### macOS
+```sh
+cargo run --release --example system_backdrop        # keys 1-4: Acrylic / Mica / Mica Alt / Blurred
+cargo run --release --example backdrop_blur          # 8 / 24 / 64 px glass panels
+cargo run --release --example obsidian_glass_spike   # frameless glass UI benchmark
+cargo run --release --example obsidian_glass_spike -- --benchmark-frames 240
+```
 
-On macOS, GPUI uses Metal for rendering. In order to use Metal, you need to do the following:
+`obsidian_glass_spike` keys: Ctrl+K palette, Space pauses scrolling, B toggles blur, Esc closes the palette, Ctrl+Q quits. Flags: `--benchmark-frames N`, `--warmup-frames N` (120), `--speed PX_PER_S` (2000), `--no-blur`, `--no-palette`.
 
-- Install [Xcode](https://apps.apple.com/us/app/xcode/id497799835?mt=12) from the macOS App Store, or from the [Apple Developer](https://developer.apple.com/download/all/) website. Note this requires a developer account.
+Measured on Windows 11 26300, RTX 5080 at 180 Hz, 1440x900 at scale 1.0, 500 cards scrolling at 2000 px/s, three glass regions with 28 px radius:
 
-> Ensure you launch Xcode after installing, and install the macOS components, which is the default option.
+| run (2400 frames) | fps | frame p50 / p95 / p99 / max ms | GPU frame p99 ms | GPU blur p99 ms |
+|---|---|---|---|---|
+| blur on | 180.0 | 5.56 / 6.34 / 6.83 / 8.09 | 0.097 | 0.056 |
+| blur off | 180.0 | 5.54 / 6.26 / 6.73 / 8.14 | 0.046 | - |
 
-- Install [Xcode command line tools](https://developer.apple.com/xcode/resources/)
+## Tests
 
-  ```sh
-  xcode-select --install
-  ```
+```sh
+cargo test --lib --tests --features test-support
+```
 
-- Ensure that the Xcode command line tools are using your newly installed copy of Xcode:
+`platform::windows::keyboard::tests::test_keyboard_mapper` depends on the active keyboard layout and fails on non-US layouts; that is upstream behaviour.
 
-  ```sh
-  sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
-  ```
+## License
 
-## The Big Picture
+Apache License 2.0, see [LICENSE-APACHE](LICENSE-APACHE) and [NOTICE](NOTICE). GPUI is Copyright Zed Industries, Inc.; this fork is a derivative work and is not affiliated with or endorsed by Zed Industries.
+
+## Upstream GPUI overview
+
+The rest of this file is the upstream GPUI README.
+
+### The Big Picture
 
 GPUI offers three different [registers](<https://en.wikipedia.org/wiki/Register_(sociolinguistics)>) depending on your needs:
 
@@ -51,7 +83,7 @@ GPUI offers three different [registers](<https://en.wikipedia.org/wiki/Register_
 
 Each of these registers has one or more corresponding contexts that can be accessed from all GPUI services. This context is your main interface to GPUI, and is used extensively throughout the framework.
 
-## Other Resources
+### Other Resources
 
 In addition to the systems above, GPUI provides a range of smaller services that are useful for building complex applications:
 

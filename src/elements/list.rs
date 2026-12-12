@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 //! A list element that can be used to render a large number of differently sized elements
 //! efficiently. Clients of this API need to ensure that elements outside of the scrolled
 //! area do not change their height for this element to function correctly. If your elements
@@ -593,8 +594,14 @@ impl StateInner {
         let dt = smooth
             .last_tick
             .map_or(Duration::from_micros(8_333), |t| now - t);
-        let step = smooth_wheel_step(smooth.pending, dt);
+        let mut step = smooth_wheel_step(smooth.pending, dt);
         let current = self.scroll_top(&self.logical_scroll_top());
+        if step == smooth.pending {
+            // f32 rounding over the eased steps leaves the end a few ulps off the notch
+            // distance; snap the last step to a 1/64 px grid.
+            let end = ((current - step) * 64.).round() * (1. / 64.);
+            step = current - end;
+        }
         let unclamped = self.move_scroll_top(current, height, step);
         smooth.pending = if unclamped {
             smooth.pending - step

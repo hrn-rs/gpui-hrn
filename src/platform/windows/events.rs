@@ -1,3 +1,4 @@
+// Modified for gpui-hrn (see NOTICE).
 use std::rc::Rc;
 
 use ::util::ResultExt;
