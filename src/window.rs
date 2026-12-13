@@ -1797,6 +1797,12 @@ impl Window {
             .set_background_appearance(background_appearance);
     }
 
+    /// Draws the title bar and the system backdrop material dark or light regardless of the
+    /// system theme; `None` goes back to following it. `appearance()` keeps reporting the system.
+    pub fn set_frame_dark(&self, dark: Option<bool>) {
+        self.platform_window.set_frame_dark(dark);
+    }
+
     /// Whether the system currently blurs what shows through a translucent window background.
     /// Remote desktop sessions drop the blur, so an app should paint itself opaque there.
     pub fn backdrop_blurs(&self) -> bool {

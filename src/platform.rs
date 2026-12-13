@@ -488,6 +488,8 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn backdrop_blurs(&self) -> bool {
         true
     }
+    /// Forces the dark or light window frame and backdrop material; `None` follows the system.
+    fn set_frame_dark(&self, _dark: Option<bool>) {}
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);

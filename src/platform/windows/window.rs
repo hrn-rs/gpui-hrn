@@ -56,6 +56,8 @@ pub struct WindowsWindowState {
     pub nc_button_pressed: Option<u32>,
     pub background_appearance: WindowBackgroundAppearance,
     pub backdrop_remote: bool,
+    /// Dark title bar and backdrop material; `None` follows the system theme.
+    pub frame_dark: Option<bool>,
 
     pub display: WindowsDisplay,
     fullscreen: Option<StyleAndBounds>,
@@ -81,6 +83,13 @@ pub(crate) struct WindowsWindowInner {
 }
 
 impl WindowsWindowState {
+    pub(crate) fn is_frame_dark(&self) -> bool {
+        self.frame_dark.unwrap_or(matches!(
+            self.appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ))
+    }
+
     fn new(
         hwnd: HWND,
         directx_devices: &DirectXDevices,
@@ -145,6 +154,7 @@ impl WindowsWindowState {
             nc_button_pressed,
             background_appearance: WindowBackgroundAppearance::Opaque,
             backdrop_remote: false,
+            frame_dark: None,
             display,
             fullscreen,
             initial_placement,
@@ -767,13 +777,19 @@ impl PlatformWindow for WindowsWindow {
         let dark = {
             let mut state = self.0.state.borrow_mut();
             state.background_appearance = background_appearance;
-            matches!(
-                state.appearance,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            )
+            state.is_frame_dark()
         };
         let remote = apply_background_appearance(self.0.hwnd, background_appearance, dark);
         self.0.state.borrow_mut().backdrop_remote = remote;
+    }
+
+    fn set_frame_dark(&self, dark: Option<bool>) {
+        let dark = {
+            let mut state = self.0.state.borrow_mut();
+            state.frame_dark = dark;
+            state.is_frame_dark()
+        };
+        set_dwm_dark_mode(self.0.hwnd, dark);
     }
 
     fn backdrop_blurs(&self) -> bool {

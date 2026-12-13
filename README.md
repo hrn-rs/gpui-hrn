@@ -14,6 +14,7 @@ Upstream base: `crates/gpui` at zed-industries/zed commit `69e2130295c2649963eb6
 - **Smooth wheel scroll.** `ListState::smooth_wheel` eases wheel notches at the display refresh rate (touchpad deltas pass through), and a bottom-pinned list scrolls up from the end again.
 - **Inactive windows.** `WindowOptions { focus: false, .. }` opens the window with `SW_SHOWNOACTIVATE` instead of taking the foreground.
 - **Frame dump.** With `GPUI_FRAME_DUMP=<dir>`, creating `<dir>/request` writes the next drawn frame to `<dir>/frame.bmp`, read back from the swap chain, which works while the session is locked or disconnected.
+- **App-chosen frame theme.** `Window::set_frame_dark(Some(bool))` draws the title bar and the DWM backdrop material dark or light regardless of the Windows app theme (`DWMWA_USE_IMMERSIVE_DARK_MODE`), so an app with its own Light or Dark setting gets a matching Acrylic. `None` follows the system again; `Window::appearance()` keeps reporting the system theme.
 - **Chords on non-Latin layouts.** For ctrl, alt and win chords on Windows, a key the active layout maps outside ASCII resolves to the US key at the same virtual-key position, so ``ctrl-` `` and `ctrl-,` match on Russian and similar layouts (which report `ё` and `б` there). Plain keys and Latin layouts are unchanged; typed text still comes from `WM_CHAR`.
 - **Text truncation.** Truncated nowrap text is re-measured when its width changes, and each measurement truncates a fresh copy of the runs (fixes a "not a char boundary" panic on Cyrillic text).
 
@@ -25,7 +26,7 @@ Depend on it as a git dependency pinned to a tag or revision:
 
 ```toml
 [dependencies]
-gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.2" }
+gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.3" }
 # or: rev = "<commit sha>"
 ```
 
@@ -33,7 +34,7 @@ To patch a dependency tree that already uses `gpui` 0.2.2 from crates.io:
 
 ```toml
 [patch.crates-io]
-gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.2" }
+gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.3" }
 ```
 
 Building on Windows needs `fxc.exe` from the Windows 10/11 SDK. It is looked up via `GPUI_FXC_PATH`, then `PATH`, then Windows Kits 10.0.26100.0.

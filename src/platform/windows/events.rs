@@ -821,10 +821,7 @@ impl WindowsWindowInner {
                 (
                     state.background_appearance,
                     state.backdrop_remote,
-                    matches!(
-                        state.appearance,
-                        WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    ),
+                    state.is_frame_dark(),
                 )
             };
             if is_remote_session() != was_remote {
@@ -1207,11 +1204,14 @@ impl WindowsWindowInner {
                 let mut lock = self.state.borrow_mut();
                 if new_appearance != lock.appearance {
                     lock.appearance = new_appearance;
+                    let follows_system = lock.frame_dark.is_none();
                     let mut callback = lock.callbacks.appearance_changed.take()?;
                     drop(lock);
                     callback();
                     self.state.borrow_mut().callbacks.appearance_changed = Some(callback);
-                    configure_dwm_dark_mode(handle, new_appearance);
+                    if follows_system {
+                        configure_dwm_dark_mode(handle, new_appearance);
+                    }
                 }
             }
         }
