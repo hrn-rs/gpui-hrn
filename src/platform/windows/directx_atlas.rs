@@ -11,7 +11,7 @@ use windows::Win32::Graphics::{
 
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
-    Point, Size, platform::AtlasTextureList,
+    Point, Size, TileId, platform::AtlasTextureList,
 };
 
 pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
@@ -27,10 +27,14 @@ struct DirectXAtlasState {
 struct DirectXAtlasTexture {
     id: AtlasTextureId,
     bytes_per_pixel: u32,
-    allocator: BucketedAtlasAllocator,
+    tiles: TileAllocator,
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
-    live_atlas_keys: u32,
+}
+
+struct TileAllocator {
+    allocator: BucketedAtlasAllocator,
+    live_tiles: u32,
 }
 
 impl DirectXAtlas {
@@ -95,9 +99,10 @@ impl PlatformAtlas for DirectXAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        let Some(tile) = lock.tiles_by_key.remove(key) else {
             return;
         };
+        let id = tile.texture_id;
 
         let textures = match id.kind {
             AtlasTextureKind::Monochrome => &mut lock.monochrome_textures,
@@ -108,14 +113,11 @@ impl PlatformAtlas for DirectXAtlas {
             return;
         };
 
-        if let Some(mut texture) = texture_slot.take() {
-            texture.decrement_ref_count();
-            if texture.is_unreferenced() {
-                textures.free_list.push(texture.id.index as usize);
-                lock.tiles_by_key.remove(key);
-            } else {
-                *texture_slot = Some(texture);
-            }
+        if let Some(texture) = texture_slot
+            && texture.tiles.deallocate(tile.tile_id)
+        {
+            *texture_slot = None;
+            textures.free_list.push(id.index as usize);
         }
     }
 }
@@ -219,10 +221,9 @@ impl DirectXAtlasState {
                 kind,
             },
             bytes_per_pixel,
-            allocator: etagere::BucketedAtlasAllocator::new(size.into()),
+            tiles: TileAllocator::new(size),
             texture,
             view,
-            live_atlas_keys: 0,
         };
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
@@ -242,20 +243,43 @@ impl DirectXAtlasState {
     }
 }
 
-impl DirectXAtlasTexture {
-    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+impl TileAllocator {
+    fn new(size: Size<DevicePixels>) -> Self {
+        Self {
+            allocator: BucketedAtlasAllocator::new(size.into()),
+            live_tiles: 0,
+        }
+    }
+
+    fn allocate(
+        &mut self,
+        texture_id: AtlasTextureId,
+        size: Size<DevicePixels>,
+    ) -> Option<AtlasTile> {
         let allocation = self.allocator.allocate(size.into())?;
-        let tile = AtlasTile {
-            texture_id: self.id,
+        self.live_tiles += 1;
+        Some(AtlasTile {
+            texture_id,
             tile_id: allocation.id.into(),
             bounds: Bounds {
                 origin: allocation.rectangle.min.into(),
                 size,
             },
             padding: 0,
-        };
-        self.live_atlas_keys += 1;
-        Some(tile)
+        })
+    }
+
+    /// Returns true once the last tile is gone and the texture can be dropped.
+    fn deallocate(&mut self, tile_id: TileId) -> bool {
+        self.allocator.deallocate(tile_id.into());
+        self.live_tiles -= 1;
+        self.live_tiles == 0
+    }
+}
+
+impl DirectXAtlasTexture {
+    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        self.tiles.allocate(self.id, size)
     }
 
     fn upload(
@@ -282,14 +306,6 @@ impl DirectXAtlasTexture {
             );
         }
     }
-
-    fn decrement_ref_count(&mut self) {
-        self.live_atlas_keys -= 1;
-    }
-
-    fn is_unreferenced(&mut self) -> bool {
-        self.live_atlas_keys == 0
-    }
 }
 
 impl From<Size<DevicePixels>> for etagere::Size {
@@ -303,6 +319,48 @@ impl From<etagere::Point> for Point<DevicePixels> {
         Point {
             x: DevicePixels::from(value.x),
             y: DevicePixels::from(value.y),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size(width: i32, height: i32) -> Size<DevicePixels> {
+        Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        }
+    }
+
+    const TEXTURE_ID: AtlasTextureId = AtlasTextureId {
+        index: 0,
+        kind: AtlasTextureKind::Polychrome,
+    };
+
+    #[test]
+    fn removed_tile_space_is_reused() {
+        let mut tiles = TileAllocator::new(size(1024, 1024));
+        let keep = tiles.allocate(TEXTURE_ID, size(1024, 512)).unwrap();
+        let drop = tiles.allocate(TEXTURE_ID, size(1024, 512)).unwrap();
+        assert!(tiles.allocate(TEXTURE_ID, size(1024, 512)).is_none());
+
+        assert!(!tiles.deallocate(drop.tile_id));
+        let reused = tiles.allocate(TEXTURE_ID, size(1024, 512)).unwrap();
+        assert_eq!(reused.bounds, drop.bounds);
+
+        assert!(!tiles.deallocate(reused.tile_id));
+        assert!(tiles.deallocate(keep.tile_id));
+    }
+
+    #[test]
+    fn churn_does_not_exhaust_texture() {
+        let mut tiles = TileAllocator::new(size(1024, 1024));
+        let _pinned = tiles.allocate(TEXTURE_ID, size(64, 64)).unwrap();
+        for _ in 0..10_000 {
+            let tile = tiles.allocate(TEXTURE_ID, size(256, 256)).unwrap();
+            assert!(!tiles.deallocate(tile.tile_id));
         }
     }
 }
