@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
+    time::Duration,
 };
 
 use ::util::{ResultExt, paths::SanitizedPath};
@@ -40,6 +41,39 @@ pub(crate) struct WindowsPlatform {
     drop_target_helper: IDropTargetHelper,
     handle: HWND,
     disable_direct_composition: bool,
+    frame_clock: Arc<FrameClock>,
+}
+
+/// Lets the vsync thread sleep while no window has asked for a frame.
+#[derive(Default)]
+pub(crate) struct FrameClock {
+    wanted: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl FrameClock {
+    fn wake(&self) {
+        if let Ok(mut wanted) = self.wanted.lock()
+            && !*wanted
+        {
+            *wanted = true;
+            self.ready.notify_one();
+        }
+    }
+
+    /// Waits up to `timeout` for a frame request and consumes it.
+    fn wait(&self, timeout: Duration) -> bool {
+        let Ok(mut wanted) = self.wanted.lock() else {
+            return true;
+        };
+        if !*wanted {
+            wanted = match self.ready.wait_timeout(wanted, timeout) {
+                Ok((guard, _)) => guard,
+                Err(_) => return true,
+            };
+        }
+        std::mem::take(&mut *wanted)
+    }
 }
 
 struct WindowsPlatformInner {
@@ -158,6 +192,7 @@ impl WindowsPlatform {
             disable_direct_composition,
             windows_version,
             drop_target_helper,
+            frame_clock: Arc::default(),
         })
     }
 
@@ -191,6 +226,10 @@ impl WindowsPlatform {
             platform_window_handle: self.handle,
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
+            frame_waker: {
+                let clock = self.frame_clock.clone();
+                Arc::new(move || clock.wake())
+            },
         }
     }
 
@@ -243,12 +282,17 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(&self.text_system);
+        let frame_clock = self.frame_clock.clone();
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
                 loop {
-                    vsync_provider.wait_for_vsync();
+                    // Idle windows get no vblank wakeups; the timeout keeps the device check.
+                    let wanted = frame_clock.wait(Duration::from_secs(1));
+                    if wanted {
+                        vsync_provider.wait_for_vsync();
+                    }
                     if check_device_lost(&directx_device.device) {
                         handle_gpu_device_lost(
                             &mut directx_device,
@@ -261,6 +305,9 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
+                    if !wanted {
+                        continue;
+                    }
                     for hwnd in all_windows.read().iter() {
                         unsafe {
                             let _ = RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
@@ -826,6 +873,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform_window_handle: HWND,
     pub(crate) disable_direct_composition: bool,
     pub(crate) directx_devices: DirectXDevices,
+    pub(crate) frame_waker: FrameWaker,
 }
 
 struct PlatformWindowCreateContext {

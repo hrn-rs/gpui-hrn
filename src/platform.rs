@@ -458,6 +458,8 @@ pub(crate) struct RequestFrameOptions {
     pub(crate) force_render: bool,
 }
 
+pub(crate) type FrameWaker = Arc<dyn Fn() + Send + Sync>;
+
 pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
@@ -495,6 +497,11 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
+    /// Wakes a frame clock that sleeps while no window needs a frame. `None` where frames are
+    /// requested on every vblank regardless.
+    fn frame_waker(&self) -> Option<FrameWaker> {
+        None
+    }
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
