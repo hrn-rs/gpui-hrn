@@ -596,14 +596,17 @@ impl StateInner {
             .map_or(Duration::from_micros(8_333), |t| now - t);
         let mut step = smooth_wheel_step(smooth.pending, dt);
         let current = self.scroll_top(&self.logical_scroll_top());
-        if step == smooth.pending {
+        let last = step == smooth.pending;
+        if last {
             // f32 rounding over the eased steps leaves the end a few ulps off the notch
             // distance; snap the last step to a 1/64 px grid.
             let end = ((current - step) * 64.).round() * (1. / 64.);
             step = current - end;
         }
         let unclamped = self.move_scroll_top(current, height, step);
-        smooth.pending = if unclamped {
+        // The snapped step differs from `pending` when rows sit off the grid; whatever is
+        // left would be eased forever at the display rate.
+        smooth.pending = if unclamped && !last {
             smooth.pending - step
         } else {
             px(0.)
@@ -1479,6 +1482,38 @@ mod wheel_tests {
         wheel_up(cx, 1.);
         let top = gap_below(&state);
         assert_eq!(top, 20., "gap below {top}");
+    }
+
+    struct OddFeed(ListState, f32);
+
+    impl Render for OddFeed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let h = self.1;
+            list(self.0.clone(), move |_, _, _| {
+                div().h(px(h)).w_full().into_any()
+            })
+            .size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn a_smooth_wheel_settles_on_rows_off_the_pixel_grid(cx: &mut TestAppContext) {
+        for (row, lines) in [(20.3, 3.), (17.7, 1.), (23.45, 2.), (19.9, 5.)] {
+            let state = ListState::new(50, ListAlignment::Bottom, px(20.)).smooth_wheel();
+            let (_, cx) = cx.add_window_view(|_, _| OddFeed(state.clone(), row));
+            cx.simulate_resize(gpui::size(px(200.), px(100.)));
+            cx.run_until_parked();
+            wheel_up(cx, lines);
+            cx.run_until_parked();
+            for _ in 0..300 {
+                std::thread::sleep(Duration::from_millis(2));
+                frame(cx);
+            }
+            let pending = state.0.borrow().smooth_wheel.unwrap().pending;
+            assert_eq!(pending, px(0.), "row {row}px, {lines} lines");
+            let asked = cx.update(|window, _| !window.next_frame_callbacks.borrow().is_empty());
+            assert!(!asked, "row {row}px, {lines} lines: still requesting frames");
+        }
     }
 
     #[gpui::test]
