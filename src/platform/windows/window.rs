@@ -29,7 +29,7 @@ use windows::{
 
 use crate::*;
 
-pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
+pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>, FrameWaker);
 
 pub struct WindowsWindowState {
     pub origin: Point<Pixels>,
@@ -392,6 +392,7 @@ impl WindowsWindow {
             platform_window_handle,
             disable_direct_composition,
             directx_devices,
+            frame_waker,
         } = creation_info;
         register_window_class(icon);
         let hide_title_bar = params
@@ -495,7 +496,7 @@ impl WindowsWindow {
             });
         }
 
-        Ok(Self(this))
+        Ok(Self(this, frame_waker))
     }
 }
 
@@ -829,6 +830,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.0.state.borrow().is_fullscreen()
+    }
+
+    fn frame_waker(&self) -> Option<FrameWaker> {
+        Some(self.1.clone())
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
